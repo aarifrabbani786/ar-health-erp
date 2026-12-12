@@ -10,7 +10,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const APP_URL = process.env.APP_URL || 'https://arhealthcare.onrender.com';
 
-app.use(express.json({ limit: '30mb' }));
+app.use(express.json({ limit: '40mb' }));
 app.use(cors());
 
 const connectionString = process.env.DATABASE_URL || '';
@@ -52,6 +52,19 @@ function nowIST() {
     return new Date().toLocaleString('en-GB', { timeZone: 'Asia/Kolkata' });
 }
 
+function distanceMeters(lat1, lon1, lat2, lon2) {
+    const toRad = (v) => (Number(v) * Math.PI) / 180;
+    const R = 6371000;
+    const dLat = toRad(Number(lat2) - Number(lat1));
+    const dLon = toRad(Number(lon2) - Number(lon1));
+    const a =
+        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
+        Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    return Math.round(R * c);
+}
+
 const DEFAULT_INSTITUTE = {
     name: 'AR HIMS & HEALTHCARE',
     logoDataUrl: '',
@@ -63,7 +76,11 @@ const DEFAULT_INSTITUTE = {
     regNo: '',
     phone: '',
     email: '',
-    placeOfSupply: 'Uttar Pradesh (09)'
+    placeOfSupply: 'Uttar Pradesh (09)',
+    geoFenceEnabled: false,
+    geoLat: '',
+    geoLng: '',
+    geoRadiusMeters: 100
 };
 
 let instituteInfo = Object.assign({}, DEFAULT_INSTITUTE);
@@ -132,11 +149,23 @@ const SEED_USERS = [
     { id: 'USR-3', name: 'Staff User', username: 'staff', password: '123', role: 'Staff', permissions: ['dashboard', 'patients', 'ipd', 'billing', 'pharmacy', 'lab', 'radiology', 'bme', 'hr', 'financials'], status: 'Active' }
 ];
 
+function createMasterCatalog() {
+    return {
+        doctors: [],
+        wards: [],
+        medicineCatalog: [],
+        labParameters: [],
+        employees: []
+    };
+}
+
 function createZeroData() {
     return {
         users: SEED_USERS.map((u) => Object.assign({}, u)),
         doctors: [],
         wards: [],
+        medicineCatalog: [],
+        labParameters: [],
         patients: [],
         appointments: [],
         ipdAdmissions: [],
@@ -255,7 +284,7 @@ function logAction(user, moduleName, action) {
         module: moduleName || 'HIMS',
         action
     });
-    if (erpData.auditLogs.length > 1000) erpData.auditLogs.length = 1000;
+    if (erpData.auditLogs.length > 1200) erpData.auditLogs.length = 1200;
 }
 
 function sanitizeUser(u) {
@@ -334,6 +363,7 @@ app.get('/api/bootstrap', (req, res) => {
     });
 });
 
+// Resets operational transactions to 0 while keeping Master Setup & Users safe
 app.post('/api/reset-zero', async (req, res) => {
     if (!canEdit(req.body && req.body.actor)) {
         return res.status(403).json({ success: false, message: 'Permission denied.' });
@@ -342,11 +372,23 @@ app.post('/api/reset-zero', async (req, res) => {
         ? erpData.users.map((u) => Object.assign({}, u))
         : SEED_USERS.map((u) => Object.assign({}, u));
     const keepInst = Object.assign({}, instituteInfo);
+    const keepDoctors = (erpData.doctors || []).slice();
+    const keepWards = (erpData.wards || []).slice();
+    const keepMeds = (erpData.medicineCatalog || []).slice();
+    const keepLabParams = (erpData.labParameters || []).slice();
+    const keepEmps = (erpData.employees || []).slice();
+
     erpData = createZeroData();
     erpData.users = keepUsers;
+    erpData.doctors = keepDoctors;
+    erpData.wards = keepWards;
+    erpData.medicineCatalog = keepMeds;
+    erpData.labParameters = keepLabParams;
+    erpData.employees = keepEmps;
     instituteInfo = keepInst;
-    serialCounters = { date: '', uhid: 1, appt: 1, bill: 1, ipd: 1, phSale: 1, phPo: 1, phPur: 1, lab: 1, rad: 1, emp: 1 };
-    logAction(req.body.actor, 'System', 'Reset all operational records to 0');
+
+    serialCounters = { date: '', uhid: 1, appt: 1, bill: 1, ipd: 1, phSale: 1, phPo: 1, phPur: 1, lab: 1, rad: 1, emp: keepEmps.length + 1 };
+    logAction(req.body.actor, 'System', 'Reset operational transactions to 0 (Master catalog preserved)');
     await saveStore();
     res.json({ success: true });
 });
@@ -403,7 +445,7 @@ app.post('/api/login', async (req, res) => {
     }
 });
 
-// Employee Self-Attendance Punch (Emp ID + Password -> Punch In / Punch Out)
+// Employee Self-Attendance Punch with Geo-Fence + Photo + Password Check
 app.post('/api/hr/self-punch', async (req, res) => {
     const b = req.body || {};
     const empId = String(b.empId || '').trim();
@@ -416,11 +458,28 @@ app.post('/api/hr/self-punch', async (req, res) => {
     const emp = (erpData.employees || []).find(
         (e) => String(e.empId || '').trim().toLowerCase() === empId.toLowerCase()
     );
-    if (!emp) {
-        return res.status(404).json({ success: false, message: 'Employee ID not found.' });
-    }
+    if (!emp) return res.status(404).json({ success: false, message: 'Employee ID not found.' });
     if (!emp.portalPassword || String(emp.portalPassword) !== pass) {
         return res.status(401).json({ success: false, message: 'Invalid Employee Portal Password.' });
+    }
+
+    let distMeters = null;
+    if (instituteInfo.geoFenceEnabled) {
+        const targetLat = Number(instituteInfo.geoLat);
+        const targetLng = Number(instituteInfo.geoLng);
+        const maxRad = Math.max(10, Number(instituteInfo.geoRadiusMeters || 100));
+        if (Number.isFinite(targetLat) && Number.isFinite(targetLng)) {
+            if (b.lat === undefined || b.lng === undefined || b.lat === null || b.lng === '') {
+                return res.status(400).json({ success: false, message: 'Location permission required for Geo-Fence attendance.' });
+            }
+            distMeters = distanceMeters(targetLat, targetLng, Number(b.lat), Number(b.lng));
+            if (distMeters > maxRad) {
+                return res.status(403).json({
+                    success: false,
+                    message: `Outside allowed area! Current distance: ${distMeters}m (Allowed limit: ${maxRad}m).`
+                });
+            }
+        }
     }
 
     const dateStr = todayISO();
@@ -428,6 +487,8 @@ app.post('/api/hr/self-punch', async (req, res) => {
     let att = (erpData.attendance || []).find(
         (x) => String(x.empId).toLowerCase() === emp.empId.toLowerCase() && x.date === dateStr
     );
+
+    const photoVal = b.photoDataUrl ? String(b.photoDataUrl) : '';
 
     if (!att) {
         att = {
@@ -439,22 +500,55 @@ app.post('/api/hr/self-punch', async (req, res) => {
             status: 'Present',
             inTime: punchType === 'IN' ? timeStr : '',
             outTime: punchType === 'OUT' ? timeStr : '',
+            photoIn: punchType === 'IN' ? photoVal : '',
+            photoOut: punchType === 'OUT' ? photoVal : '',
+            distanceMeters: distMeters,
             source: 'Self Punch'
         };
         erpData.attendance.unshift(att);
     } else {
-        if (punchType === 'IN') att.inTime = timeStr;
-        if (punchType === 'OUT') att.outTime = timeStr;
+        if (punchType === 'IN') {
+            att.inTime = timeStr;
+            if (photoVal) att.photoIn = photoVal;
+        }
+        if (punchType === 'OUT') {
+            att.outTime = timeStr;
+            if (photoVal) att.photoOut = photoVal;
+        }
+        if (distMeters !== null) att.distanceMeters = distMeters;
         att.status = 'Present';
         att.source = 'Self Punch';
     }
 
-    logAction(`${emp.name} (${emp.empId})`, 'Self Attendance', `Punch ${punchType} at ${timeStr} on ${dateStr}`);
+    const geoNote = distMeters !== null ? ` [${distMeters}m]` : '';
+    logAction(`${emp.name} (${emp.empId})`, 'Self Attendance', `Punch ${punchType} at ${timeStr} on ${dateStr}${geoNote}`);
     await saveStore();
-    res.json({ success: true, punchType, time: timeStr, attendance: att });
+    res.json({ success: true, punchType, time: timeStr, distanceMeters: distMeters, attendance: att });
 });
 
-// Institute / Logo Setup
+// Staff Self Password Change / Save
+app.post('/api/hr/self-password', async (req, res) => {
+    const b = req.body || {};
+    const empId = String(b.empId || '').trim();
+    const oldPass = String(b.oldPassword || '');
+    const newPass = String(b.newPassword || '').trim();
+    if (!empId || !oldPass || newPass.length < 3) {
+        return res.status(400).json({ success: false, message: 'Emp ID, current password & new password (min 3 chars) required.' });
+    }
+    const emp = (erpData.employees || []).find(
+        (e) => String(e.empId || '').trim().toLowerCase() === empId.toLowerCase()
+    );
+    if (!emp) return res.status(404).json({ success: false, message: 'Employee not found.' });
+    if (!emp.portalPassword || String(emp.portalPassword) !== oldPass) {
+        return res.status(401).json({ success: false, message: 'Current password is incorrect.' });
+    }
+    emp.portalPassword = newPass;
+    logAction(`${emp.name} (${emp.empId})`, 'Self Security', 'Updated own portal password');
+    await saveStore();
+    res.json({ success: true, message: 'Portal password updated successfully.' });
+});
+
+// Institute / Logo / Geo-Fence Setup
 app.post('/api/institute/save', async (req, res) => {
     if (!canEdit(req.body.actor)) return res.status(403).json({ success: false, message: 'Permission denied.' });
     const b = req.body || {};
@@ -469,11 +563,73 @@ app.post('/api/institute/save', async (req, res) => {
         regNo: String(b.regNo || '').trim(),
         phone: String(b.phone || '').trim(),
         email: String(b.email || '').trim(),
-        placeOfSupply: String(b.placeOfSupply || 'Uttar Pradesh (09)').trim()
+        placeOfSupply: String(b.placeOfSupply || 'Uttar Pradesh (09)').trim(),
+        geoFenceEnabled: Boolean(b.geoFenceEnabled),
+        geoLat: b.geoLat !== undefined ? String(b.geoLat).trim() : instituteInfo.geoLat,
+        geoLng: b.geoLng !== undefined ? String(b.geoLng).trim() : instituteInfo.geoLng,
+        geoRadiusMeters: Math.max(10, Number(b.geoRadiusMeters || 100))
     });
-    logAction(b.actor, 'Institute Setup', `Updated institute profile & logo: ${instituteInfo.name}`);
+    logAction(b.actor, 'Institute Setup', `Saved profile, logo & geo-fence (${instituteInfo.geoRadiusMeters}m)`);
     await saveStore();
     res.json({ success: true, institute: instituteInfo });
+});
+
+// Medicine Master Catalog (Persistent Set / Save)
+app.post('/api/pharmacy/catalog/save', async (req, res) => {
+    const b = req.body || {};
+    const name = String(b.medicineName || '').trim();
+    if (!name) return res.status(400).json({ success: false, message: 'Medicine name required.' });
+    const med = {
+        medId: b.medId || `MED-${Date.now().toString().slice(-5)}`,
+        medicineName: name,
+        batch: String(b.batch || 'BATCH-1').trim(),
+        expiry: String(b.expiry || '').trim(),
+        costPrice: r2(b.costPrice || 0),
+        mrp: r2(b.mrp || 0),
+        saleRate: r2(b.saleRate || b.mrp || 0),
+        gstPct: r2(b.gstPct || 0)
+    };
+    const idx = (erpData.medicineCatalog || []).findIndex(
+        (x) => x.medicineName.toLowerCase() === med.medicineName.toLowerCase()
+    );
+    if (idx >= 0) erpData.medicineCatalog[idx] = med;
+    else erpData.medicineCatalog.unshift(med);
+
+    const st = (erpData.pharmacyStock || []).find(
+        (s) => s.medicineName.toLowerCase() === med.medicineName.toLowerCase() && s.batch.toLowerCase() === med.batch.toLowerCase()
+    );
+    if (st) {
+        st.costPrice = med.costPrice;
+        st.mrp = med.mrp;
+        st.saleRate = med.saleRate;
+        if (med.expiry) st.expiry = med.expiry;
+    }
+
+    logAction(b.actor, 'Medicine Master', `Saved ${med.medicineName} (MRP ₹${med.mrp})`);
+    await saveStore();
+    res.json({ success: true, medicine: med });
+});
+
+// Lab Parameter Master (Persistent Set / Save)
+app.post('/api/lab/parameter/save', async (req, res) => {
+    const b = req.body || {};
+    const testName = String(b.testName || '').trim();
+    if (!testName) return res.status(400).json({ success: false, message: 'Test / Parameter name required.' });
+    const param = {
+        paramId: b.paramId || `PRM-${Date.now().toString().slice(-4)}`,
+        testName,
+        unit: String(b.unit || '').trim(),
+        refRange: String(b.refRange || '').trim()
+    };
+    const idx = (erpData.labParameters || []).findIndex(
+        (x) => x.testName.toLowerCase() === param.testName.toLowerCase()
+    );
+    if (idx >= 0) erpData.labParameters[idx] = param;
+    else erpData.labParameters.unshift(param);
+
+    logAction(b.actor, 'Lab Parameter Master', `Saved parameter ${param.testName} (${param.unit}, ${param.refRange})`);
+    await saveStore();
+    res.json({ success: true, parameter: param });
 });
 
 // Doctors & Wards
@@ -666,6 +822,7 @@ app.post('/api/bills/create', async (req, res) => {
     (bill.items || []).forEach((it) => {
         if (it.cancelled) return;
         if (it.module === 'LAB') {
+            const prm = (erpData.labParameters || []).find((p) => p.testName.toLowerCase() === it.name.toLowerCase());
             erpData.laboratory.unshift({
                 testId: nextSerial('lab', 'LAB'),
                 billNo: bill.billNo,
@@ -674,8 +831,8 @@ app.post('/api/bills/create', async (req, res) => {
                 patientName: bill.patientName,
                 testName: it.name,
                 resultValue: '',
-                unit: '',
-                refRange: '',
+                unit: prm ? prm.unit : '',
+                refRange: prm ? prm.refRange : '',
                 doctorName: bill.doctor,
                 verified: false,
                 status: 'Pending',
@@ -801,6 +958,23 @@ app.post('/api/pharmacy/purchase/save', async (req, res) => {
             saleRate
         });
     }
+
+    const catIdx = (erpData.medicineCatalog || []).findIndex(
+        (c) => c.medicineName.toLowerCase() === pur.medicineName.toLowerCase()
+    );
+    const catObj = {
+        medId: catIdx >= 0 ? erpData.medicineCatalog[catIdx].medId : `MED-${Date.now().toString().slice(-5)}`,
+        medicineName: pur.medicineName,
+        batch: pur.batch,
+        expiry: pur.expiry,
+        costPrice,
+        mrp,
+        saleRate,
+        gstPct: catIdx >= 0 ? (erpData.medicineCatalog[catIdx].gstPct || 0) : 0
+    };
+    if (catIdx >= 0) erpData.medicineCatalog[catIdx] = catObj;
+    else erpData.medicineCatalog.unshift(catObj);
+
     logAction(b.actor, 'Pharmacy Purchase', `Purchased ${pur.medicineName} (${pur.batch}) x${qty}`);
     await saveStore();
     res.json({ success: true, purchase: pur });
@@ -814,6 +988,14 @@ app.post('/api/pharmacy/stock/mrp-update', async (req, res) => {
     if (req.body.saleRate !== undefined) st.saleRate = r2(req.body.saleRate);
     if (req.body.costPrice !== undefined) st.costPrice = r2(req.body.costPrice);
     if (req.body.qty !== undefined) st.qty = Math.max(0, Number(req.body.qty));
+
+    const cat = (erpData.medicineCatalog || []).find((c) => c.medicineName.toLowerCase() === st.medicineName.toLowerCase());
+    if (cat) {
+        cat.mrp = st.mrp;
+        cat.saleRate = st.saleRate;
+        cat.costPrice = st.costPrice;
+    }
+
     logAction(req.body.actor, 'MRP / Rate Change', `Updated ${st.medicineName} (${st.batch}) MRP:${st.mrp}`);
     await saveStore();
     res.json({ success: true, stock: st });
@@ -961,16 +1143,18 @@ app.post('/api/pharmacy/audit/save', async (req, res) => {
 app.post('/api/lab/save', async (req, res) => {
     const b = req.body || {};
     const existing = b.testId ? (erpData.laboratory || []).find((x) => x.testId === b.testId) : null;
+    const testName = String(b.testName || (existing ? existing.testName : '')).trim();
+    const prm = (erpData.labParameters || []).find((p) => p.testName.toLowerCase() === testName.toLowerCase());
     const row = {
         testId: existing ? existing.testId : nextSerial('lab', 'LAB'),
         billNo: b.billNo || (existing ? existing.billNo : '-'),
         date: b.date || (existing ? existing.date : todayISO()),
         uhid: b.uhid || (existing ? existing.uhid : '-'),
         patientName: String(b.patientName || (existing ? existing.patientName : '')).trim(),
-        testName: String(b.testName || (existing ? existing.testName : '')).trim(),
+        testName,
         resultValue: String(b.resultValue !== undefined ? b.resultValue : (existing ? existing.resultValue : '')).trim(),
-        unit: String(b.unit !== undefined ? b.unit : (existing ? existing.unit : '')).trim(),
-        refRange: String(b.refRange !== undefined ? b.refRange : (existing ? existing.refRange : '')).trim(),
+        unit: String(b.unit !== undefined && b.unit !== '' ? b.unit : (existing && existing.unit ? existing.unit : (prm ? prm.unit : ''))).trim(),
+        refRange: String(b.refRange !== undefined && b.refRange !== '' ? b.refRange : (existing && existing.refRange ? existing.refRange : (prm ? prm.refRange : ''))).trim(),
         doctorName: String(b.doctorName || (existing ? existing.doctorName : '')).trim(),
         verified: Boolean(b.verified),
         status: b.verified ? 'Verified' : (b.resultValue ? 'Reported' : 'Pending'),
@@ -1031,7 +1215,7 @@ app.post('/api/bme/save', async (req, res) => {
     res.json({ success: true, bme: rec });
 });
 
-// HR: Employee Master (Create + Edit Designation/Salary/Password), Attendance, Roster & Salary
+// HR: Employee Master, Attendance, Roster & Salary
 app.post('/api/hr/employee/save', async (req, res) => {
     const b = req.body || {};
     if (!b.name) return res.status(400).json({ success: false, message: 'Employee name required.' });
@@ -1074,7 +1258,7 @@ app.post('/api/hr/attendance/save', async (req, res) => {
         source: 'HR Desk'
     };
     const idx = (erpData.attendance || []).findIndex((x) => x.empId === att.empId && x.date === att.date);
-    if (idx >= 0) erpData.attendance[idx] = att;
+    if (idx >= 0) erpData.attendance[idx] = Object.assign({}, erpData.attendance[idx], att);
     else erpData.attendance.unshift(att);
     logAction(b.actor, 'HR Attendance', `${att.empName} - ${att.status} (${att.date})`);
     await saveStore();
@@ -1198,62 +1382,61 @@ const HTML = [
 '  <link rel="icon" href="data:," />',
 '  <style>',
 '    * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Segoe UI", system-ui, sans-serif; }',
-'    body { min-height: 100vh; color: #0f172a; font-size: 13px; background: #061b12; background-image: radial-gradient(circle at 12% 18%, rgba(34, 197, 94, 0.34), transparent 42%), radial-gradient(circle at 88% 82%, rgba(16, 185, 129, 0.32), transparent 46%); }',
+'    body { min-height: 100vh; color: #0f172a; font-size: 13px; background: #0b192c; background-image: radial-gradient(circle at 14% 16%, rgba(13, 148, 136, 0.35), transparent 44%), radial-gradient(circle at 86% 84%, rgba(2, 132, 199, 0.30), transparent 46%); }',
 '    #loginWrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 18px; }',
-'    .login-box { width: 920px; max-width: 97vw; border-radius: 26px; overflow: hidden; display: grid; grid-template-columns: 0.9fr 1.1fr; background: rgba(248, 253, 250, 0.97); box-shadow: 0 28px 70px rgba(0, 0, 0, 0.55); }',
-'    .left-panel { background: linear-gradient(155deg, #052e16 0%, #14532d 60%, #065f46 100%); color: #fff; padding: 30px 26px; display: flex; flex-direction: column; justify-content: space-between; }',
-'    .logo-slot { width: 76px; height: 76px; border-radius: 18px; display: flex; align-items: center; justify-content: center; font-size: 26px; font-weight: 900; color: #bbf7d0; background: rgba(255,255,255,0.14); border: 2px solid rgba(134, 239, 172, 0.65); margin-bottom: 14px; overflow: hidden; }',
+'    .login-box { width: 980px; max-width: 97vw; border-radius: 24px; overflow: hidden; display: grid; grid-template-columns: 0.85fr 1.15fr; background: #f8fafc; box-shadow: 0 28px 70px rgba(0, 0, 0, 0.55); border: 1px solid rgba(255,255,255,0.25); }',
+'    .left-panel { background: linear-gradient(160deg, #0f172a 0%, #115e59 58%, #0f766e 100%); color: #fff; padding: 28px 24px; display: flex; flex-direction: column; justify-content: space-between; }',
+'    .logo-slot { width: 76px; height: 76px; border-radius: 18px; display: flex; align-items: center; justify-content: center; font-size: 26px; font-weight: 900; color: #99f6e4; background: rgba(255,255,255,0.14); border: 2px solid rgba(153, 246, 228, 0.65); margin-bottom: 14px; overflow: hidden; }',
 '    .logo-slot img { width: 100%; height: 100%; object-fit: cover; }',
-'    .left-panel h1 { font-size: 30px; font-weight: 900; line-height: 1.05; }',
-'    .left-panel h1 span { display: block; font-size: 12.5px; letter-spacing: 2px; color: #86efac; margin-top: 6px; }',
-'    .left-panel p { margin-top: 10px; font-size: 12.5px; line-height: 1.5; color: #dcfce7; }',
-'    .right-panel { padding: 28px 30px; display: flex; flex-direction: column; justify-content: center; gap: 16px; }',
-'    .right-panel h2 { font-size: 24px; font-weight: 900; color: #052e16; margin-bottom: 10px; }',
-'    .punch-box { background: #ecfdf5; border: 1.5px solid #86efac; border-radius: 16px; padding: 14px; }',
-'    .punch-box h3 { font-size: 14px; font-weight: 900; color: #052e16; margin-bottom: 8px; }',
-'    .fld { display: flex; flex-direction: column; gap: 4px; margin-bottom: 9px; }',
-'    .fld label { font-size: 11px; font-weight: 800; text-transform: uppercase; color: #1e293b; }',
-'    .fld input, .fld select, .fld textarea { width: 100%; padding: 8px 10px; border: 1.5px solid #94a3b8; border-radius: 9px; font-size: 12.5px; font-weight: 700; color: #052e16; background: #fff; outline: none; }',
-'    .fld input:focus, .fld select:focus { border-color: #15803d; }',
-'    .btn-main { width: 100%; padding: 12px; border: none; border-radius: 12px; cursor: pointer; background: linear-gradient(135deg, #16a34a, #065f46); color: #fff; font-size: 14.5px; font-weight: 900; }',
-'    .err-msg { min-height: 18px; margin-top: 8px; font-size: 12.5px; font-weight: 800; color: #b91c1c; }',
+'    .left-panel h1 { font-size: 28px; font-weight: 900; line-height: 1.08; }',
+'    .left-panel h1 span { display: block; font-size: 12px; letter-spacing: 2px; color: #99f6e4; margin-top: 6px; }',
+'    .left-panel p { margin-top: 10px; font-size: 12.5px; line-height: 1.5; color: #ccfbf1; }',
+'    .right-panel { padding: 24px 28px; display: flex; flex-direction: column; gap: 14px; }',
+'    .card-sec { background: #fff; border: 1px solid #cbd5e1; border-radius: 16px; padding: 14px; }',
+'    .card-sec h2, .card-sec h3 { font-size: 16px; font-weight: 900; color: #0f172a; margin-bottom: 10px; }',
+'    .fld { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }',
+'    .fld label { font-size: 11px; font-weight: 800; text-transform: uppercase; color: #334155; }',
+'    .fld input, .fld select, .fld textarea { width: 100%; padding: 7px 10px; border: 1.5px solid #94a3b8; border-radius: 9px; font-size: 12.5px; font-weight: 700; color: #0f172a; background: #fff; outline: none; }',
+'    .fld input:focus, .fld select:focus { border-color: #0d9488; }',
+'    .btn-main { width: 100%; padding: 11px; border: none; border-radius: 11px; cursor: pointer; background: linear-gradient(135deg, #0d9488, #0f172a); color: #fff; font-size: 14px; font-weight: 900; }',
+'    .err-msg { min-height: 16px; margin-top: 6px; font-size: 12px; font-weight: 800; color: #b91c1c; }',
 '    #appWrap { display: none; min-height: 100vh; }',
-'    .side { width: 245px; background: #052e16; color: #fff; padding: 12px 10px; display: flex; flex-direction: column; gap: 4px; flex-shrink: 0; }',
-'    .side-hdr { display: flex; align-items: center; gap: 10px; padding: 6px 8px 10px; border-bottom: 1px solid rgba(255,255,255,0.2); margin-bottom: 4px; }',
-'    .side-logo { width: 38px; height: 38px; border-radius: 10px; background: rgba(255,255,255,0.14); display: flex; align-items: center; justify-content: center; font-weight: 900; color: #86efac; overflow: hidden; flex-shrink: 0; }',
+'    .side { width: 245px; background: #0f172a; color: #fff; padding: 12px 10px; display: flex; flex-direction: column; gap: 4px; flex-shrink: 0; border-right: 1px solid rgba(255,255,255,0.12); }',
+'    .side-hdr { display: flex; align-items: center; gap: 10px; padding: 6px 8px 10px; border-bottom: 1px solid rgba(255,255,255,0.18); margin-bottom: 4px; }',
+'    .side-logo { width: 38px; height: 38px; border-radius: 10px; background: rgba(255,255,255,0.14); display: flex; align-items: center; justify-content: center; font-weight: 900; color: #99f6e4; overflow: hidden; flex-shrink: 0; }',
 '    .side-logo img { width: 100%; height: 100%; object-fit: cover; }',
-'    .side h3 { color: #86efac; font-size: 16px; font-weight: 900; }',
-'    .nav-btn { width: 100%; text-align: left; padding: 8px 11px; border: none; border-radius: 9px; background: transparent; color: #f0fdf4; font-weight: 700; font-size: 12.5px; cursor: pointer; }',
-'    .nav-btn:hover, .nav-btn.active { background: rgba(34, 197, 94, 0.34); color: #fff; }',
-'    .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }',
-'    .top { background: rgba(248, 253, 250, 0.96); padding: 9px 16px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 700; border-bottom: 1px solid #cbd5e1; }',
+'    .side h3 { color: #99f6e4; font-size: 15px; font-weight: 900; }',
+'    .nav-btn { width: 100%; text-align: left; padding: 8px 11px; border: none; border-radius: 9px; background: transparent; color: #e2e8f0; font-weight: 700; font-size: 12.5px; cursor: pointer; }',
+'    .nav-btn:hover, .nav-btn.active { background: #0d9488; color: #fff; }',
+'    .main { flex: 1; display: flex; flex-direction: column; min-width: 0; background: #f1f5f9; }',
+'    .top { background: #fff; padding: 9px 16px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 700; border-bottom: 1px solid #cbd5e1; }',
 '    .work { padding: 14px; display: flex; flex-direction: column; gap: 12px; }',
 '    .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }',
 '    .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }',
 '    .grid2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }',
-'    .stat { background: rgba(248, 253, 250, 0.96); border-radius: 14px; padding: 12px 14px; box-shadow: 0 8px 20px rgba(0,0,0,0.16); border-left: 4px solid #16a34a; }',
-'    .stat small { font-size: 10.5px; font-weight: 800; color: #334155; text-transform: uppercase; }',
-'    .stat strong { display: block; font-size: 18px; font-weight: 900; color: #052e16; margin-top: 3px; }',
-'    .panel { background: rgba(248, 253, 250, 0.96); border-radius: 14px; padding: 14px; box-shadow: 0 8px 20px rgba(0,0,0,0.16); margin-bottom: 12px; }',
-'    .panel h3 { font-size: 14px; font-weight: 900; color: #052e16; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; }',
+'    .stat { background: #fff; border-radius: 14px; padding: 12px 14px; box-shadow: 0 4px 14px rgba(15,23,42,0.08); border-left: 4px solid #0d9488; }',
+'    .stat small { font-size: 10.5px; font-weight: 800; color: #475569; text-transform: uppercase; }',
+'    .stat strong { display: block; font-size: 18px; font-weight: 900; color: #0f172a; margin-top: 3px; }',
+'    .panel { background: #fff; border-radius: 14px; padding: 14px; box-shadow: 0 4px 14px rgba(15,23,42,0.08); border: 1px solid #e2e8f0; margin-bottom: 12px; }',
+'    .panel h3 { font-size: 14px; font-weight: 900; color: #0f172a; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; padding-bottom: 6px; border-bottom: 1px solid #f1f5f9; }',
 '    .tbl-wrap { overflow-x: auto; background: #fff; border-radius: 10px; border: 1px solid #cbd5e1; }',
 '    table { width: 100%; border-collapse: collapse; font-size: 12px; }',
-'    th { background: #dcfce7; color: #052e16; font-weight: 800; padding: 7px 8px; text-align: left; white-space: nowrap; }',
-'    td { padding: 6px 8px; border-bottom: 1px solid #e2e8f0; font-weight: 600; }',
+'    th { background: #ccfbf1; color: #0f172a; font-weight: 800; padding: 7px 8px; text-align: left; white-space: nowrap; }',
+'    td { padding: 6px 8px; border-bottom: 1px solid #e2e8f0; font-weight: 600; vertical-align: middle; }',
 '    .btn { padding: 6px 10px; border: none; border-radius: 8px; font-weight: 800; font-size: 11.5px; cursor: pointer; }',
-'    .btn-g { background: #15803d; color: #fff; }',
+'    .btn-g { background: #0d9488; color: #fff; }',
 '    .btn-r { background: #dc2626; color: #fff; }',
 '    .btn-w { background: #d97706; color: #fff; }',
-'    .btn-b { background: #0369a1; color: #fff; }',
-'    .btn-o { background: #fff; color: #0f172a; border: 1px solid #94a3b8; }',
-'    .chart-box { background: #fff; border: 1px solid #cbd5e1; border-radius: 12px; padding: 12px; }',
+'    .btn-b { background: #0284c7; color: #fff; }',
+'    .btn-o { background: #f8fafc; color: #0f172a; border: 1px solid #94a3b8; }',
+'    .chart-box { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 12px; padding: 12px; }',
 '    .bar-row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }',
 '    .bar-lbl { width: 130px; font-size: 11.5px; font-weight: 800; color: #0f172a; }',
 '    .bar-track { flex: 1; height: 18px; background: #e2e8f0; border-radius: 9px; overflow: hidden; }',
-'    .bar-fill { height: 100%; background: linear-gradient(90deg, #16a34a, #0ea5e9); }',
-'    .bar-val { width: 100px; text-align: right; font-size: 11.5px; font-weight: 800; color: #052e16; }',
-'    .toast { position: fixed; right: 16px; bottom: 16px; background: #052e16; color: #fff; padding: 10px 16px; border-radius: 10px; font-weight: 700; display: none; z-index: 9999; }',
-'    @media (max-width: 880px) { .login-box { grid-template-columns: 1fr; } #appWrap { flex-direction: column; } .side { width: 100%; } .grid4, .grid3, .grid2 { grid-template-columns: 1fr; } }',
+'    .bar-fill { height: 100%; background: linear-gradient(90deg, #0d9488, #0284c7); }',
+'    .bar-val { width: 100px; text-align: right; font-size: 11.5px; font-weight: 800; color: #0f172a; }',
+'    .toast { position: fixed; right: 16px; bottom: 16px; background: #0f172a; color: #fff; padding: 10px 16px; border-radius: 10px; font-weight: 700; display: none; z-index: 9999; }',
+'    @media (max-width: 900px) { .login-box { grid-template-columns: 1fr; } #appWrap { flex-direction: column; } .side { width: 100%; } .grid4, .grid3, .grid2 { grid-template-columns: 1fr; } }',
 '  </style>',
 '</head>',
 '<body>',
@@ -1262,13 +1445,13 @@ const HTML = [
 '      <div class="left-panel">',
 '        <div>',
 '          <div class="logo-slot" id="loginLogoBox">AR</div>',
-'          <h1 id="loginBrandTitle">AR HIMS<span>ALL-IN-ONE ENTERPRISE SUITE</span></h1>',
-'          <p>Hospital • Medical College • Pharmacy (PO, Purchase, MRP, Sale, Return, Audit) • IPD/OPD • Lab/Rad • BME Portable • HR Self-Punch & Payroll.</p>',
+'          <h1 id="loginBrandTitle">AR HIMS<span>ENTERPRISE SUITE</span></h1>',
+'          <p>Hospital • Medical College • Pharmacy (Catalog, PO, Purchase, MRP, Sale, Return, Audit) • IPD/OPD • Lab Parameters • BME • HR Geo-Punch & Payroll.</p>',
 '        </div>',
-'        <div style="font-size:12px;color:#bbf7d0;font-weight:700;">AR Healthcare System • 0-Start Clean Edition</div>',
+'        <div style="font-size:12px;color:#99f6e4;font-weight:700;">AR Healthcare System • Geo-Fence + Camera Ready</div>',
 '      </div>',
 '      <div class="right-panel">',
-'        <div>',
+'        <div class="card-sec">',
 '          <h2>Sign In to AR HIMS</h2>',
 '          <form id="loginForm">',
 '            <div class="fld"><label for="uInp">Username</label><input id="uInp" type="text" placeholder="Enter username" autocomplete="off" required /></div>',
@@ -1277,17 +1460,32 @@ const HTML = [
 '          </form>',
 '          <div class="err-msg" id="errBox"></div>',
 '        </div>',
-'        <div class="punch-box">',
-'          <h3>Employee Self-Attendance Punch (In / Out)</h3>',
+'        <div class="card-sec">',
+'          <h3>Employee Self-Attendance (Geo-Fence + Photo + Password Update)</h3>',
 '          <div class="grid2">',
 '            <div class="fld" style="margin-bottom:6px;"><label>Employee ID *</label><input id="spEmpId" placeholder="e.g. EMP121226-001" /></div>',
 '            <div class="fld" style="margin-bottom:6px;"><label>Portal Password *</label><input id="spPass" type="password" placeholder="Password" /></div>',
+'          </div>',
+'          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px;">',
+'            <button class="btn btn-b" id="startCamBtn" type="button">Start Camera</button>',
+'            <button class="btn btn-o" id="snapPhotoBtn" type="button">Click Photo</button>',
+'            <video id="camVid" width="84" height="62" autoplay playsinline style="display:none;border-radius:8px;border:1px solid #94a3b8;object-fit:cover;"></video>',
+'            <canvas id="camCan" width="160" height="120" style="display:none;"></canvas>',
+'            <img id="camSnapPrev" width="76" height="58" style="display:none;border-radius:8px;border:2px solid #0d9488;object-fit:cover;" />',
+'            <span id="geoStatusTxt" style="font-size:11px;font-weight:800;color:#0f766e;">GPS: Ready</span>',
 '          </div>',
 '          <div style="display:flex;gap:8px;">',
 '            <button class="btn btn-g" style="flex:1;padding:8px;" id="punchInBtn" type="button">Punch IN</button>',
 '            <button class="btn btn-w" style="flex:1;padding:8px;" id="punchOutBtn" type="button">Punch OUT</button>',
 '          </div>',
-'          <div class="err-msg" id="punchMsg" style="color:#065f46;min-height:16px;margin-top:6px;"></div>',
+'          <div class="err-msg" id="punchMsg" style="color:#0f766e;min-height:16px;margin-top:6px;"></div>',
+'          <details style="margin-top:8px;"><summary style="cursor:pointer;font-weight:800;color:#0f172a;font-size:12px;">Change / Save My Portal Password</summary>',
+'            <div class="grid2" style="margin-top:6px;">',
+'              <div class="fld" style="margin-bottom:4px;"><label>Current Password</label><input id="chOldPass" type="password" /></div>',
+'              <div class="fld" style="margin-bottom:4px;"><label>New Password</label><input id="chNewPass" type="password" /></div>',
+'            </div>',
+'            <button class="btn btn-b" id="chPassBtn" type="button">Save New Password</button>',
+'          </details>',
 '        </div>',
 '      </div>',
 '    </div>',
@@ -1296,12 +1494,12 @@ const HTML = [
 '    <aside class="side">',
 '      <div class="side-hdr"><div class="side-logo" id="sideLogoBox">AR</div><h3 id="sideBrand">AR HIMS</h3></div>',
 '      <button class="nav-btn active" data-tab="dash">Dashboard & Graphs</button>',
-'      <button class="nav-btn" data-tab="inst">Institute / Logo / GST</button>',
+'      <button class="nav-btn" data-tab="inst">Institute / Logo / Geo-Fence</button>',
 '      <button class="nav-btn" data-tab="pat">Patients & Appointments</button>',
 '      <button class="nav-btn" data-tab="ipd">IPD Admit, Wards & Dr</button>',
-'      <button class="nav-btn" data-tab="bill">Hospital Billing (Edit/Print)</button>',
-'      <button class="nav-btn" data-tab="pharm">Pharmacy (PO/Pur/Sale/Ret)</button>',
-'      <button class="nav-btn" data-tab="diag">Lab & Radiology Results</button>',
+'      <button class="nav-btn" data-tab="bill">Hospital Billing</button>',
+'      <button class="nav-btn" data-tab="pharm">Pharmacy ERP & Catalog</button>',
+'      <button class="nav-btn" data-tab="diag">Lab Parameters & Reports</button>',
 '      <button class="nav-btn" data-tab="bme">BME Portable Suite</button>',
 '      <button class="nav-btn" data-tab="hr">HR (Emp/Punch/Roster/Salary)</button>',
 '      <button class="nav-btn" data-tab="fin">Financials & Cashbook</button>',
@@ -1312,13 +1510,13 @@ const HTML = [
 '        <div><span id="whoTxt">User</span> • <span id="dbTxt"></span></div>',
 '        <div style="display:flex;gap:7px;flex-wrap:wrap;">',
 '          <button class="btn btn-b" id="expJsonBtn" type="button">Backup JSON</button>',
-'          <button class="btn btn-w" id="resetZeroBtn" type="button">Reset All to 0</button>',
+'          <button class="btn btn-w" id="resetZeroBtn" type="button">Reset Txns to 0</button>',
 '          <button class="btn btn-o" id="refBtn" type="button">Refresh</button>',
 '          <button class="btn btn-r" id="outBtn" type="button">Logout</button>',
 '        </div>',
 '      </header>',
 '      <div class="work">',
-'        <!-- 1. DASHBOARD & GRAPHS -->',
+'        <!-- 1. DASHBOARD -->',
 '        <section id="tab-dash" class="tab">',
 '          <div class="grid4">',
 '            <div class="stat"><small>Total Revenue (Hosp+Pharm)</small><strong id="sSales">₹ 0.00</strong></div>',
@@ -1338,7 +1536,7 @@ const HTML = [
 '          </div>',
 '          <div class="panel"><h3>Date-Wise Separate Ledger Filter <input type="date" id="dashDateFilter" style="padding:4px 8px;border-radius:7px;border:1px solid #94a3b8;" /></h3><div class="tbl-wrap"><table><thead><tr><th>Date</th><th>Ref ID</th><th>Module</th><th>Party / Patient</th><th>Mode</th><th>Net Amount</th><th>Paid</th><th>Due</th></tr></thead><tbody id="dashLedgerBody"></tbody></table></div></div>',
 '        </section>',
-'        <!-- 2. INSTITUTE / LOGO / GST SETUP -->',
+'        <!-- 2. INSTITUTE / LOGO / GEO-FENCE -->',
 '        <section id="tab-inst" class="tab" style="display:none;">',
 '          <div class="panel"><h3>Institute / Medical College / Hospital / Pharmacy Master & Logo</h3>',
 '            <div class="grid2"><div class="fld"><label>Upload Logo (PNG / JPG)</label><input id="inLogoFile" type="file" accept="image/*" /></div><div class="fld"><label>Logo Preview</label><div id="inLogoPrev" style="height:44px;display:flex;align-items:center;gap:8px;font-weight:800;">No logo</div></div></div>',
@@ -1346,7 +1544,9 @@ const HTML = [
 '            <div class="grid3"><div class="fld"><label>GSTIN Number</label><input id="inGst" /></div><div class="fld"><label>Drug License No</label><input id="inDl" /></div><div class="fld"><label>Hospital / College Reg No</label><input id="inReg" /></div></div>',
 '            <div class="grid3"><div class="fld"><label>Phone</label><input id="inPhone" /></div><div class="fld"><label>Email</label><input id="inEmail" /></div><div class="fld"><label>State & Code</label><input id="inPos" /></div></div>',
 '            <div class="fld"><label>Full Address</label><input id="inAddr" /></div>',
-'            <button class="btn btn-g" id="saveInstBtn" type="button">Save Institute & Logo</button>',
+'            <h3 style="margin-top:8px;">Attendance Geo-Fence Area Lock (50m / 100m / Custom)</h3>',
+'            <div class="grid4"><div class="fld"><label>Geo-Fence Lock</label><select id="inGeoEn"><option value="false">Disabled (Any Location)</option><option value="true">Enabled (Area Locked)</option></select></div><div class="fld"><label>Latitude</label><input id="inGeoLat" placeholder="e.g. 27.5600" /></div><div class="fld"><label>Longitude</label><input id="inGeoLng" placeholder="e.g. 77.6600" /></div><div class="fld"><label>Allowed Radius (Meters)</label><input id="inGeoRad" type="number" min="10" placeholder="50 or 100" /></div></div>',
+'            <div style="display:flex;gap:8px;flex-wrap:wrap;"><button class="btn btn-b" id="pickCurrentGpsBtn" type="button">Fetch My Current GPS</button><button class="btn btn-g" id="saveInstBtn" type="button">Save Institute, Logo & Geo-Fence</button></div>',
 '          </div>',
 '        </section>',
 '        <!-- 3. PATIENTS & APPOINTMENTS -->',
@@ -1389,15 +1589,22 @@ const HTML = [
 '          </div>',
 '          <div class="panel"><h3>All Bills (Edit, Print Invoice & Delete)</h3><div class="tbl-wrap"><table><thead><tr><th>Date</th><th>Bill No</th><th>UHID</th><th>Patient</th><th>Net</th><th>Paid</th><th>Due</th><th>Mode</th><th>Actions</th></tr></thead><tbody id="billsBody"></tbody></table></div></div>',
 '        </section>',
-'        <!-- 6. PHARMACY ERP -->',
+'        <!-- 6. PHARMACY ERP & PERSISTENT MEDICINE CATALOG -->',
 '        <section id="tab-pharm" class="tab" style="display:none;">',
+'          <div class="panel"><h3>0. Medicine Master Catalog (Set Once — Auto-Fetches in Purchase & Sale)</h3>',
+'            <div class="grid4"><div class="fld"><label>Medicine Name *</label><input id="mcName" list="medMasterList" placeholder="Type or select" /></div><div class="fld"><label>Default Batch</label><input id="mcBatch" /></div><div class="fld"><label>Expiry</label><input id="mcExp" placeholder="MM/YY" /></div><div class="fld"><label>Cost Price</label><input id="mcCost" type="number" min="0" /></div></div>',
+'            <div class="grid3"><div class="fld"><label>MRP</label><input id="mcMrp" type="number" min="0" /></div><div class="fld"><label>Sale Rate</label><input id="mcRate" type="number" min="0" /></div><div class="fld"><label>GST %</label><input id="mcGst" type="number" min="0" /></div></div>',
+'            <button class="btn btn-g" id="saveMedCatBtn" type="button">Save Medicine Master</button>',
+'            <datalist id="medMasterList"></datalist>',
+'            <div class="tbl-wrap" style="margin-top:8px;"><table><thead><tr><th>Medicine</th><th>Batch</th><th>Expiry</th><th>Cost</th><th>MRP</th><th>Sale Rate</th><th>GST%</th></tr></thead><tbody id="medCatBody"></tbody></table></div>',
+'          </div>',
 '          <div class="grid2">',
-'            <div class="panel"><h3>1. Purchase Order (PO Banana & Print)</h3><div class="grid2"><div class="fld"><label>Supplier *</label><input id="poSup" /></div><div class="fld"><label>Medicine *</label><input id="poMed" /></div></div><div class="grid2"><div class="fld"><label>Order Qty</label><input id="poQty" type="number" min="0" /></div><div class="fld"><label>Est. Rate</label><input id="poRate" type="number" min="0" /></div></div><button class="btn btn-g" id="savePoBtn" type="button">Create PO</button><div class="tbl-wrap" style="margin-top:8px;"><table><thead><tr><th>PO No</th><th>Supplier</th><th>Medicine</th><th>Qty</th><th>Total</th><th>Print</th></tr></thead><tbody id="poBody"></tbody></table></div></div>',
-'            <div class="panel"><h3>2. Purchase Entry (Stock In)</h3><div class="grid3"><div class="fld"><label>Supplier</label><input id="purSup" /></div><div class="fld"><label>Bill No</label><input id="purInv" /></div><div class="fld"><label>Medicine *</label><input id="purMed" /></div></div><div class="grid4"><div class="fld"><label>Batch *</label><input id="purBatch" /></div><div class="fld"><label>Expiry</label><input id="purExp" placeholder="MM/YY" /></div><div class="fld"><label>Qty</label><input id="purQty" type="number" min="0" /></div><div class="fld"><label>Cost Price</label><input id="purCost" type="number" min="0" /></div></div><div class="grid2"><div class="fld"><label>MRP</label><input id="purMrp" type="number" min="0" /></div><div class="fld"><label>Sale Rate</label><input id="purRate" type="number" min="0" /></div></div><button class="btn btn-g" id="savePurBtn" type="button">Save Purchase</button></div>',
+'            <div class="panel"><h3>1. Purchase Order (PO Banana & Print)</h3><div class="grid2"><div class="fld"><label>Supplier *</label><input id="poSup" /></div><div class="fld"><label>Medicine *</label><input id="poMed" list="medMasterList" /></div></div><div class="grid2"><div class="fld"><label>Order Qty</label><input id="poQty" type="number" min="0" /></div><div class="fld"><label>Est. Rate</label><input id="poRate" type="number" min="0" /></div></div><button class="btn btn-g" id="savePoBtn" type="button">Create PO</button><div class="tbl-wrap" style="margin-top:8px;"><table><thead><tr><th>PO No</th><th>Supplier</th><th>Medicine</th><th>Qty</th><th>Total</th><th>Print</th></tr></thead><tbody id="poBody"></tbody></table></div></div>',
+'            <div class="panel"><h3>2. Purchase Entry (Stock In — Auto-Fetch from Catalog)</h3><div class="grid3"><div class="fld"><label>Supplier</label><input id="purSup" /></div><div class="fld"><label>Bill No</label><input id="purInv" /></div><div class="fld"><label>Medicine *</label><input id="purMed" list="medMasterList" /></div></div><div class="grid4"><div class="fld"><label>Batch *</label><input id="purBatch" /></div><div class="fld"><label>Expiry</label><input id="purExp" placeholder="MM/YY" /></div><div class="fld"><label>Qty</label><input id="purQty" type="number" min="0" /></div><div class="fld"><label>Cost Price</label><input id="purCost" type="number" min="0" /></div></div><div class="grid2"><div class="fld"><label>MRP</label><input id="purMrp" type="number" min="0" /></div><div class="fld"><label>Sale Rate</label><input id="purRate" type="number" min="0" /></div></div><button class="btn btn-g" id="savePurBtn" type="button">Save Purchase</button></div>',
 '          </div>',
 '          <div class="panel"><h3>3. Stock & MRP / Sale Rate / Cost Change</h3><div class="tbl-wrap"><table><thead><tr><th>Medicine</th><th>Batch</th><th>Expiry</th><th>Stock Qty</th><th>Cost</th><th>MRP</th><th>Sale Rate</th><th>Update MRP/Rate</th></tr></thead><tbody id="stkBody"></tbody></table></div></div>',
-'          <div class="panel"><h3>4. Pharmacy Sale (Single Batch Entry + Print)</h3>',
-'            <div class="grid4"><div class="fld"><label>UHID (Auto-Fetch)</label><input id="phUhid" /></div><div class="fld"><label>Patient Name</label><input id="phPat" /></div><div class="fld"><label>Medicine *</label><input id="phMed" /></div><div class="fld"><label>Batch No *</label><input id="phBatch" /></div></div>',
+'          <div class="panel"><h3>4. Pharmacy Sale (Single Batch Entry — Auto-Fetch Medicine & Batch)</h3>',
+'            <div class="grid4"><div class="fld"><label>UHID (Auto-Fetch)</label><input id="phUhid" /></div><div class="fld"><label>Patient Name</label><input id="phPat" /></div><div class="fld"><label>Medicine *</label><input id="phMed" list="medMasterList" /></div><div class="fld"><label>Batch No *</label><input id="phBatch" /></div></div>',
 '            <div class="grid4"><div class="fld"><label>Qty</label><input id="phQty" type="number" min="0" /></div><div class="fld"><label>Sale Rate</label><input id="phRate" type="number" min="0" /></div><div class="fld"><label>MRP</label><input id="phMrp" type="number" min="0" /></div><div class="fld"><label>Cost Price</label><input id="phCost" type="number" min="0" /></div></div>',
 '            <div class="grid4"><div class="fld"><label>Discount %</label><input id="phDisc" type="number" min="0" /></div><div class="fld"><label>GST %</label><input id="phGst" type="number" min="0" /></div><div class="fld"><label>Paid Amount</label><input id="phPaid" type="number" min="0" /></div><div class="fld"><label>Mode</label><select id="phMode"><option>Cash</option><option>UPI / QR</option><option>Card</option><option>Credit</option></select></div></div>',
 '            <button class="btn btn-g" id="savePhSaleBtn" type="button">Save Pharmacy Sale</button>',
@@ -1405,13 +1612,19 @@ const HTML = [
 '          </div>',
 '          <div class="grid2">',
 '            <div class="panel"><h3>5. Isolated Sale Return</h3><div class="grid2"><div class="fld"><label>Invoice No *</label><input id="retInv" /></div><div class="fld"><label>Batch No *</label><input id="retBatch" /></div></div><div class="grid2"><div class="fld"><label>Return Qty *</label><input id="retQty" type="number" min="0" /></div><div class="fld"><label>Refund Mode</label><select id="retMode"><option>Cash</option><option>UPI / QR</option><option>Card</option><option>Credit</option></select></div></div><button class="btn btn-w" id="savePhRetBtn" type="button">Process Return</button><div class="tbl-wrap" style="margin-top:8px;"><table><thead><tr><th>Ret ID</th><th>Invoice</th><th>Batch</th><th>Qty</th><th>Refund</th></tr></thead><tbody id="phRetBody"></tbody></table></div></div>',
-'            <div class="panel"><h3>6. Pharmacy Stock Audit</h3><div class="grid2"><div class="fld"><label>Medicine *</label><input id="aMed" /></div><div class="fld"><label>Batch</label><input id="aBatch" /></div></div><div class="grid3"><div class="fld"><label>Sys Qty</label><input id="aSys" type="number" min="0" /></div><div class="fld"><label>Phys Qty</label><input id="aPhys" type="number" min="0" /></div><div class="fld"><label>Rate</label><input id="aRate" type="number" min="0" /></div></div><button class="btn btn-g" id="saveAudBtn" type="button">Save Audit & Sync</button><div class="tbl-wrap" style="margin-top:8px;"><table><thead><tr><th>Medicine</th><th>Batch</th><th>Sys</th><th>Phys</th><th>Diff</th></tr></thead><tbody id="audBody"></tbody></table></div></div>',
+'            <div class="panel"><h3>6. Pharmacy Stock Audit</h3><div class="grid2"><div class="fld"><label>Medicine *</label><input id="aMed" list="medMasterList" /></div><div class="fld"><label>Batch</label><input id="aBatch" /></div></div><div class="grid3"><div class="fld"><label>Sys Qty</label><input id="aSys" type="number" min="0" /></div><div class="fld"><label>Phys Qty</label><input id="aPhys" type="number" min="0" /></div><div class="fld"><label>Rate</label><input id="aRate" type="number" min="0" /></div></div><button class="btn btn-g" id="saveAudBtn" type="button">Save Audit & Sync</button><div class="tbl-wrap" style="margin-top:8px;"><table><thead><tr><th>Medicine</th><th>Batch</th><th>Sys</th><th>Phys</th><th>Diff</th></tr></thead><tbody id="audBody"></tbody></table></div></div>',
 '          </div>',
 '        </section>',
-'        <!-- 7. LAB & RADIOLOGY -->',
+'        <!-- 7. LAB PARAMETER MASTER & LAB/RAD REPORTS -->',
 '        <section id="tab-diag" class="tab" style="display:none;">',
+'          <div class="panel"><h3>0. Lab Parameter Master (Set Once — Auto-Fetches Unit & Normal Range)</h3>',
+'            <div class="grid3"><div class="fld"><label>Test / Parameter Name *</label><input id="lpName" list="labParamList" placeholder="e.g. Hemoglobin / FBS / CBC" /></div><div class="fld"><label>Unit</label><input id="lpUnit" placeholder="e.g. g/dL, mg/dL" /></div><div class="fld"><label>Normal Reference Range</label><input id="lpRef" placeholder="e.g. 13.0 - 17.0" /></div></div>',
+'            <button class="btn btn-g" id="saveLabParamBtn" type="button">Save Lab Parameter</button>',
+'            <datalist id="labParamList"></datalist>',
+'            <div class="tbl-wrap" style="margin-top:8px;"><table><thead><tr><th>Parameter / Test</th><th>Unit</th><th>Normal Reference Range</th></tr></thead><tbody id="labParamBody"></tbody></table></div>',
+'          </div>',
 '          <div class="panel"><h3>Laboratory Result Entry & Print Report</h3>',
-'            <div class="grid4"><div class="fld"><label>Test ID (Blank = New)</label><input id="lId" /></div><div class="fld"><label>UHID (Auto-Fetch)</label><input id="lUhid" /></div><div class="fld"><label>Patient *</label><input id="lPat" /></div><div class="fld"><label>Test Name *</label><input id="lTest" /></div></div>',
+'            <div class="grid4"><div class="fld"><label>Test ID (Blank = New)</label><input id="lId" /></div><div class="fld"><label>UHID (Auto-Fetch)</label><input id="lUhid" /></div><div class="fld"><label>Patient *</label><input id="lPat" /></div><div class="fld"><label>Test Name * (Auto-Fetch Unit/Range)</label><input id="lTest" list="labParamList" /></div></div>',
 '            <div class="grid4"><div class="fld"><label>Result Value</label><input id="lVal" /></div><div class="fld"><label>Unit</label><input id="lUnit" /></div><div class="fld"><label>Normal Range</label><input id="lRef" /></div><div class="fld"><label>Doctor</label><select id="lDoc"></select></div></div>',
 '            <button class="btn btn-g" id="saveLabBtn" type="button">Save & Verify Lab Report</button>',
 '            <div class="tbl-wrap" style="margin-top:8px;"><table><thead><tr><th>ID</th><th>UHID</th><th>Patient</th><th>Test</th><th>Result</th><th>Status</th><th>Action</th></tr></thead><tbody id="labBody"></tbody></table></div>',
@@ -1432,7 +1645,7 @@ const HTML = [
 '            <div class="tbl-wrap" style="margin-top:8px;"><table><thead><tr><th>ID</th><th>Equipment</th><th>Serial</th><th>Location</th><th>Cal Due</th><th>Battery</th><th>Status</th><th>Edit</th></tr></thead><tbody id="bmeBody"></tbody></table></div>',
 '          </div>',
 '        </section>',
-'        <!-- 9. HR SUITE (EMPLOYEE MASTER + EDIT + SELF PUNCH + ROSTER + SALARY) -->',
+'        <!-- 9. HR SUITE -->',
 '        <section id="tab-hr" class="tab" style="display:none;">',
 '          <div class="panel"><h3>1. Employee Master (Create & Update Designation, Salary & Portal Password)</h3>',
 '            <div class="grid4"><div class="fld"><label>Emp ID (Blank = Auto, Or Edit)</label><input id="eId" placeholder="Auto or click Edit" /></div><div class="fld"><label>Name *</label><input id="eName" /></div><div class="fld"><label>Designation *</label><input id="eDesig" /></div><div class="fld"><label>Department</label><input id="eDept" /></div></div>',
@@ -1442,7 +1655,7 @@ const HTML = [
 '            <div class="tbl-wrap" style="margin-top:8px;"><table><thead><tr><th>Emp ID</th><th>Name</th><th>Designation</th><th>Dept</th><th>Basic</th><th>Allowance</th><th>Edit</th></tr></thead><tbody id="empBody"></tbody></table></div>',
 '          </div>',
 '          <div class="grid2">',
-'            <div class="panel"><h3>2. Attendance & Self-Punch Records</h3><div class="grid2"><div class="fld"><label>Employee *</label><select id="atEmp"></select></div><div class="fld"><label>Date</label><input id="atDate" type="date" /></div></div><div class="grid3"><div class="fld"><label>Status</label><select id="atStat"><option>Present</option><option>Absent</option><option>Half Day</option><option>Leave</option></select></div><div class="fld"><label>In Time</label><input id="atIn" type="time" /></div><div class="fld"><label>Out Time</label><input id="atOut" type="time" /></div></div><button class="btn btn-g" id="saveAttBtn" type="button">Mark Attendance</button><div class="tbl-wrap" style="margin-top:8px;"><table><thead><tr><th>Date</th><th>Emp ID</th><th>Name</th><th>Status</th><th>In-Out</th><th>Source</th></tr></thead><tbody id="attBody"></tbody></table></div></div>',
+'            <div class="panel"><h3>2. Attendance & Self-Punch Records (With Photo & Distance)</h3><div class="grid2"><div class="fld"><label>Employee *</label><select id="atEmp"></select></div><div class="fld"><label>Date</label><input id="atDate" type="date" /></div></div><div class="grid3"><div class="fld"><label>Status</label><select id="atStat"><option>Present</option><option>Absent</option><option>Half Day</option><option>Leave</option></select></div><div class="fld"><label>In Time</label><input id="atIn" type="time" /></div><div class="fld"><label>Out Time</label><input id="atOut" type="time" /></div></div><button class="btn btn-g" id="saveAttBtn" type="button">Mark Attendance</button><div class="tbl-wrap" style="margin-top:8px;"><table><thead><tr><th>Date</th><th>Emp ID</th><th>Name</th><th>Status</th><th>In-Out</th><th>Photo</th><th>Source</th></tr></thead><tbody id="attBody"></tbody></table></div></div>',
 '            <div class="panel"><h3>3. Duty Roster (Shift Schedule)</h3><div class="grid2"><div class="fld"><label>Employee *</label><select id="roEmp"></select></div><div class="fld"><label>Date</label><input id="roDate" type="date" /></div></div><div class="grid2"><div class="fld"><label>Shift</label><select id="roShift"><option>Morning (08:00 - 16:00)</option><option>Evening (16:00 - 00:00)</option><option>Night (00:00 - 08:00)</option><option>General (09:00 - 17:00)</option></select></div><div class="fld"><label>Ward / Duty Area</label><input id="roArea" /></div></div><button class="btn btn-g" id="saveRosBtn" type="button">Assign Roster</button><div class="tbl-wrap" style="margin-top:8px;"><table><thead><tr><th>Date</th><th>Emp</th><th>Shift</th><th>Area</th></tr></thead><tbody id="rosBody"></tbody></table></div></div>',
 '          </div>',
 '          <div class="panel"><h3>4. Salary Calculation (Auto-Count Present Days from Attendance) & Printable Pay Slip</h3>',
@@ -1464,7 +1677,7 @@ const HTML = [
 '        <!-- 11. USERS & AUDIT LOG -->',
 '        <section id="tab-usr" class="tab" style="display:none;">',
 '          <div class="panel"><h3>User Management</h3><div class="grid4"><div class="fld"><label>Full Name *</label><input id="uFull" /></div><div class="fld"><label>Username *</label><input id="uLogin" /></div><div class="fld"><label>Password *</label><input id="uPwd" /></div><div class="fld"><label>Role</label><select id="uRole"><option>Staff</option><option>Admin</option><option>Super Admin</option></select></div></div><button class="btn btn-g" id="saveUsrBtn" type="button">Create User</button><div class="tbl-wrap" style="margin-top:8px;"><table><thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Status</th><th>Action</th></tr></thead><tbody id="usrBody"></tbody></table></div></div>',
-'          <div class="panel"><h3>System Audit Trail (Includes Self Attendance Punches & Updates)</h3><div class="tbl-wrap"><table><thead><tr><th>Time</th><th>User</th><th>Module</th><th>Action</th></tr></thead><tbody id="logBody"></tbody></table></div></div>',
+'          <div class="panel"><h3>System Audit Trail</h3><div class="tbl-wrap"><table><thead><tr><th>Time</th><th>User</th><th>Module</th><th>Action</th></tr></thead><tbody id="logBody"></tbody></table></div></div>',
 '        </section>',
 '      </div>',
 '    </div>',
@@ -1477,13 +1690,15 @@ const HTML = [
 '    var INST = {};',
 '    var CART = [];',
 '    var pendingLogoUrl = "";',
-'    function notify(msg) { var el = document.getElementById("toastBox"); el.textContent = msg; el.style.display = "block"; clearTimeout(window._tmr); window._tmr = setTimeout(function () { el.style.display = "none"; }, 2800); }',
+'    var capturedPhotoUrl = "";',
+'    var camStream = null;',
+'    function notify(msg) { var el = document.getElementById("toastBox"); el.textContent = msg; el.style.display = "block"; clearTimeout(window._tmr); window._tmr = setTimeout(function () { el.style.display = "none"; }, 3000); }',
 '    function esc(v) { return String(v == null ? "" : v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }',
 '    function actorName() { return ME ? ME.username : "Aarif"; }',
 '    function applyBranding() {',
 '      var title = INST.name || "AR HIMS";',
 '      document.getElementById("sideBrand").textContent = title;',
-'      document.getElementById("loginBrandTitle").innerHTML = esc(title) + "<span>ALL-IN-ONE ENTERPRISE SUITE</span>";',
+'      document.getElementById("loginBrandTitle").innerHTML = esc(title) + "<span>ENTERPRISE SUITE</span>";',
 '      if (INST.logoDataUrl) {',
 '        var imgTag = "<img src=\\"" + INST.logoDataUrl + "\\" alt=\\"Logo\\" />";',
 '        document.getElementById("loginLogoBox").innerHTML = imgTag;',
@@ -1494,6 +1709,11 @@ const HTML = [
 '        document.getElementById("sideLogoBox").textContent = "AR";',
 '        document.getElementById("inLogoPrev").textContent = "No logo uploaded";',
 '      }',
+'      if (INST.geoFenceEnabled) {',
+'        document.getElementById("geoStatusTxt").textContent = "Geo-Fence: ON (" + (INST.geoRadiusMeters || 100) + "m)";',
+'      } else {',
+'        document.getElementById("geoStatusTxt").textContent = "Geo-Fence: OFF";',
+'      }',
 '    }',
 '    document.getElementById("inLogoFile").addEventListener("change", function (e) {',
 '      var file = e.target.files && e.target.files[0]; if (!file) return;',
@@ -1501,25 +1721,68 @@ const HTML = [
 '      reader.onload = function (ev) { pendingLogoUrl = ev.target.result; document.getElementById("inLogoPrev").innerHTML = "<img src=\\"" + pendingLogoUrl + "\\" style=\\"height:38px;border-radius:6px;\\" /><span>Ready to Save</span>"; };',
 '      reader.readAsDataURL(file);',
 '    });',
-'    function printDoc(title, bodyHtml) {',
-'      var w = window.open("", "_blank", "width=880,height=720");',
-'      if (!w) return;',
-'      var logoHtml = INST.logoDataUrl ? "<img src=\\"" + INST.logoDataUrl + "\\" style=\\"height:54px;width:54px;object-fit:contain;\\" />" : "";',
-'      var hdr = "<div style=\\"display:flex;align-items:center;justify-content:space-between;border-bottom:2px solid #052e16;padding-bottom:10px;margin-bottom:14px;\\">" + logoHtml + "<div style=\\"flex:1;text-align:center;\\"><h2 style=\\"margin:0;color:#052e16;font-size:20px;\\">" + esc(INST.name || "AR HIMS") + "</h2><div style=\\"font-size:12px;\\">" + esc(INST.orgType || "") + " • " + esc(INST.address || "") + "</div><div style=\\"font-size:11px;\\">GSTIN: " + esc(INST.gstin || "-") + " | DL: " + esc(INST.drugLicense || "-") + " | Reg: " + esc(INST.regNo || "-") + " | Ph: " + esc(INST.phone || "-") + "</div></div></div>";',
-'      w.document.write("<html><head><title>" + esc(title) + "</title><style>@media print{.no-print{display:none;}}body{font-family:Segoe UI,sans-serif;padding:20px;font-size:12.5px;color:#0f172a;}table{width:100%;border-collapse:collapse;margin-top:10px;}th,td{border:1px solid #64748b;padding:7px;text-align:left;}th{background:#dcfce7;}</style></head><body>" + hdr + bodyHtml + "<div style=\\"margin-top:34px;display:flex;justify-content:space-between;font-size:12px;\\"><span>Generated: " + esc(new Date().toLocaleString()) + "</span><b>Authorized Signatory</b></div></body></html>");',
-'      w.document.close(); w.focus(); setTimeout(function () { w.print(); }, 250);',
+'    document.getElementById("pickCurrentGpsBtn").addEventListener("click", function () {',
+'      if (!navigator.geolocation) return notify("Geolocation not supported");',
+'      navigator.geolocation.getCurrentPosition(function (pos) {',
+'        document.getElementById("inGeoLat").value = pos.coords.latitude.toFixed(6);',
+'        document.getElementById("inGeoLng").value = pos.coords.longitude.toFixed(6);',
+'        document.getElementById("inGeoEn").value = "true";',
+'        notify("Fetched current GPS coordinates");',
+'      }, function (err) { notify("GPS Error: " + err.message); });',
+'    });',
+'    document.getElementById("startCamBtn").addEventListener("click", async function () {',
+'      try {',
+'        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return notify("Camera API not available");',
+'        camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" }, audio: false });',
+'        var vid = document.getElementById("camVid"); vid.srcObject = camStream; vid.style.display = "inline-block";',
+'      } catch (err) { notify("Camera error: " + err.message); }',
+'    });',
+'    document.getElementById("snapPhotoBtn").addEventListener("click", function () {',
+'      var vid = document.getElementById("camVid"); var can = document.getElementById("camCan");',
+'      if (!camStream || vid.style.display === "none") return notify("Start camera first");',
+'      var ctx = can.getContext("2d"); ctx.drawImage(vid, 0, 0, can.width, can.height);',
+'      capturedPhotoUrl = can.toDataURL("image/jpeg", 0.72);',
+'      var prev = document.getElementById("camSnapPrev"); prev.src = capturedPhotoUrl; prev.style.display = "inline-block";',
+'      notify("Photo clicked!");',
+'    });',
+'    function getGeoCoords() {',
+'      return new Promise(function (resolve) {',
+'        if (!navigator.geolocation) return resolve(null);',
+'        navigator.geolocation.getCurrentPosition(function (pos) {',
+'          resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude });',
+'        }, function () { resolve(null); }, { enableHighAccuracy: true, timeout: 6000 });',
+'      });',
 '    }',
 '    async function doSelfPunch(punchType) {',
-'      var msgEl = document.getElementById("punchMsg"); msgEl.textContent = "";',
-'      var empId = document.getElementById("spEmpId").value.trim();',
-'      var pass = document.getElementById("spPass").value;',
-'      var r = await fetch("/api/hr/self-punch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ empId: empId, password: pass, punchType: punchType }) });',
+'      var msgEl = document.getElementById("punchMsg"); msgEl.textContent = "Checking location & punching...";',
+'      var empId = document.getElementById("spEmpId").value.trim(); var pass = document.getElementById("spPass").value;',
+'      var coords = await getGeoCoords();',
+'      var payload = { empId: empId, password: pass, punchType: punchType, photoDataUrl: capturedPhotoUrl };',
+'      if (coords) { payload.lat = coords.lat; payload.lng = coords.lng; }',
+'      var r = await fetch("/api/hr/self-punch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });',
 '      var j = await r.json();',
-'      if (j.success) { msgEl.style.color = "#065f46"; msgEl.textContent = "Punch " + punchType + " recorded at " + j.time + " (" + j.attendance.empName + ")"; document.getElementById("spPass").value = ""; }',
-'      else { msgEl.style.color = "#b91c1c"; msgEl.textContent = j.message || "Punch failed"; }',
+'      if (j.success) {',
+'        var dTxt = (j.distanceMeters !== null && j.distanceMeters !== undefined) ? (" • Dist: " + j.distanceMeters + "m") : "";',
+'        msgEl.style.color = "#0f766e"; msgEl.textContent = "Punch " + punchType + " recorded at " + j.time + " (" + j.attendance.empName + ")" + dTxt;',
+'        document.getElementById("spPass").value = "";',
+'      } else { msgEl.style.color = "#b91c1c"; msgEl.textContent = j.message || "Punch failed"; }',
 '    }',
 '    document.getElementById("punchInBtn").addEventListener("click", function () { doSelfPunch("IN"); });',
 '    document.getElementById("punchOutBtn").addEventListener("click", function () { doSelfPunch("OUT"); });',
+'    document.getElementById("chPassBtn").addEventListener("click", async function () {',
+'      var empId = document.getElementById("spEmpId").value.trim();',
+'      var oldPass = document.getElementById("chOldPass").value; var newPass = document.getElementById("chNewPass").value;',
+'      var r = await fetch("/api/hr/self-password", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ empId: empId, oldPassword: oldPass, newPassword: newPass }) });',
+'      var j = await r.json();',
+'      if (j.success) { document.getElementById("chOldPass").value = ""; document.getElementById("chNewPass").value = ""; notify(j.message); } else notify(j.message || "Error");',
+'    });',
+'    function printDoc(title, bodyHtml) {',
+'      var w = window.open("", "_blank", "width=880,height=720"); if (!w) return;',
+'      var logoHtml = INST.logoDataUrl ? "<img src=\\"" + INST.logoDataUrl + "\\" style=\\"height:56px;width:56px;object-fit:contain;\\" />" : "";',
+'      var hdr = "<div style=\\"display:flex;align-items:center;justify-content:space-between;border-bottom:2px solid #0f172a;padding-bottom:10px;margin-bottom:14px;\\">" + logoHtml + "<div style=\\"flex:1;text-align:center;\\"><h2 style=\\"margin:0;color:#0f172a;font-size:20px;\\">" + esc(INST.name || "AR HIMS") + "</h2><div style=\\"font-size:12px;\\">" + esc(INST.orgType || "") + " • " + esc(INST.address || "") + "</div><div style=\\"font-size:11px;\\">GSTIN: " + esc(INST.gstin || "-") + " | DL: " + esc(INST.drugLicense || "-") + " | Reg: " + esc(INST.regNo || "-") + " | Ph: " + esc(INST.phone || "-") + "</div></div></div>";',
+'      w.document.write("<html><head><title>" + esc(title) + "</title><style>body{font-family:Segoe UI,sans-serif;padding:20px;font-size:12.5px;color:#0f172a;}table{width:100%;border-collapse:collapse;margin-top:10px;}th,td{border:1px solid #64748b;padding:7px;text-align:left;}th{background:#ccfbf1;}</style></head><body>" + hdr + bodyHtml + "<div style=\\"margin-top:34px;display:flex;justify-content:space-between;font-size:12px;\\"><span>Printed: " + esc(new Date().toLocaleString()) + "</span><b>Authorized Signatory</b></div></body></html>");',
+'      w.document.close(); w.focus(); setTimeout(function () { w.print(); }, 250);',
+'    }',
 '    function autoFetchPatient(uhidVal, targetNameId, targetMobId) {',
 '      if (!DATA || !uhidVal) return;',
 '      var q = String(uhidVal).trim().toLowerCase();',
@@ -1537,25 +1800,39 @@ const HTML = [
 '        autoFetchPatient(el.value, map[id][0], map[id][1]);',
 '      });',
 '    });',
+'    function autoFetchMedicine(medVal, batchId, costId, mrpId, rateId, gstId) {',
+'      if (!DATA || !medVal) return;',
+'      var q = String(medVal).trim().toLowerCase();',
+'      var st = (DATA.pharmacyStock || []).find(function (s) { return String(s.medicineName).toLowerCase() === q; });',
+'      var cat = (DATA.medicineCatalog || []).find(function (c) { return String(c.medicineName).toLowerCase() === q; });',
+'      var src = st || cat;',
+'      if (src) {',
+'        if (batchId && document.getElementById(batchId) && !document.getElementById(batchId).value) document.getElementById(batchId).value = src.batch || "";',
+'        if (costId && document.getElementById(costId)) document.getElementById(costId).value = src.costPrice || 0;',
+'        if (mrpId && document.getElementById(mrpId)) document.getElementById(mrpId).value = src.mrp || 0;',
+'        if (rateId && document.getElementById(rateId)) document.getElementById(rateId).value = src.saleRate || src.mrp || 0;',
+'        if (gstId && document.getElementById(gstId) && cat) document.getElementById(gstId).value = cat.gstPct || 0;',
+'        notify("Auto-fetched medicine: " + src.medicineName);',
+'      }',
+'    }',
+'    document.getElementById("purMed").addEventListener("change", function () { autoFetchMedicine(this.value, "purBatch", "purCost", "purMrp", "purRate", null); });',
+'    document.getElementById("phMed").addEventListener("change", function () { autoFetchMedicine(this.value, "phBatch", "phCost", "phMrp", "phRate", "phGst"); });',
+'    document.getElementById("lTest").addEventListener("change", function () {',
+'      var q = String(this.value || "").trim().toLowerCase();',
+'      var prm = (DATA && DATA.labParameters || []).find(function (p) { return String(p.testName).toLowerCase() === q; });',
+'      if (prm) { document.getElementById("lUnit").value = prm.unit || ""; document.getElementById("lRef").value = prm.refRange || ""; notify("Auto-fetched lab parameter"); }',
+'    });',
 '    document.getElementById("pUhid").addEventListener("change", function () {',
 '      var q = this.value.trim().toLowerCase();',
 '      var p = (DATA && DATA.patients || []).find(function (x) { return String(x.uhid).toLowerCase() === q; });',
-'      if (p) {',
-'        document.getElementById("pName").value = p.name; document.getElementById("pGuard").value = p.guardian || ""; document.getElementById("pMob").value = p.contact || ""; document.getElementById("pAge").value = p.age || ""; document.getElementById("pGen").value = p.gender || "Male"; document.getElementById("pDoc").value = p.doctor || ""; document.getElementById("pDept").value = p.department || ""; document.getElementById("pAddr").value = p.address || ""; document.getElementById("pDiag").value = p.diagnosis || ""; document.getElementById("pRx").value = p.rxText || "";',
-'        notify("Loaded patient for Edit");',
-'      }',
+'      if (p) { document.getElementById("pName").value = p.name; document.getElementById("pGuard").value = p.guardian || ""; document.getElementById("pMob").value = p.contact || ""; document.getElementById("pAge").value = p.age || ""; document.getElementById("pGen").value = p.gender || "Male"; document.getElementById("pDoc").value = p.doctor || ""; document.getElementById("pDept").value = p.department || ""; document.getElementById("pAddr").value = p.address || ""; document.getElementById("pDiag").value = p.diagnosis || ""; document.getElementById("pRx").value = p.rxText || ""; notify("Loaded patient for Edit"); }',
 '    });',
 '    function fillSalaryFromEmp() {',
-'      var empId = document.getElementById("saEmp").value;',
-'      var mo = document.getElementById("saMonth").value;',
+'      var empId = document.getElementById("saEmp").value; var mo = document.getElementById("saMonth").value;',
 '      var emp = (DATA && DATA.employees || []).find(function (x) { return x.empId === empId; });',
-'      if (emp) {',
-'        document.getElementById("saBasic").value = emp.basicSalary || 0;',
-'        document.getElementById("saAllow").value = emp.allowance || 0;',
-'      }',
+'      if (emp) { document.getElementById("saBasic").value = emp.basicSalary || 0; document.getElementById("saAllow").value = emp.allowance || 0; }',
 '      var pCount = (DATA && DATA.attendance || []).filter(function (a) {',
-'        var matchEmp = String(a.empId) === String(empId);',
-'        var matchMo = !mo || String(a.date || "").startsWith(mo);',
+'        var matchEmp = String(a.empId) === String(empId); var matchMo = !mo || String(a.date || "").startsWith(mo);',
 '        return matchEmp && matchMo && (a.status === "Present" || a.status === "Half Day");',
 '      }).reduce(function (sum, a) { return sum + (a.status === "Half Day" ? 0.5 : 1); }, 0);',
 '      if (empId) document.getElementById("saPdays").value = pCount;',
@@ -1565,13 +1842,11 @@ const HTML = [
 '    function enterApp(u) { ME = u; sessionStorage.setItem("ar_user", JSON.stringify(u)); document.getElementById("loginWrap").style.display = "none"; document.getElementById("appWrap").style.display = "flex"; document.getElementById("whoTxt").textContent = u.name + " (" + u.role + ")"; loadData(); }',
 '    function doLogout() { sessionStorage.removeItem("ar_user"); ME = null; document.getElementById("uInp").value = ""; document.getElementById("pInp").value = ""; document.getElementById("errBox").textContent = ""; document.getElementById("appWrap").style.display = "none"; document.getElementById("loginWrap").style.display = "flex"; }',
 '    document.getElementById("loginForm").addEventListener("submit", async function (e) {',
-'      e.preventDefault();',
-'      var errEl = document.getElementById("errBox"); errEl.textContent = "";',
+'      e.preventDefault(); var errEl = document.getElementById("errBox"); errEl.textContent = "";',
 '      var u = document.getElementById("uInp").value.trim(); var p = document.getElementById("pInp").value;',
 '      try {',
 '        var r = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: u, password: p }) });',
-'        var j = await r.json();',
-'        if (j && j.success && j.user) { enterApp(j.user); } else { errEl.textContent = (j && j.message) ? j.message : "Invalid Username or Password."; }',
+'        var j = await r.json(); if (j && j.success && j.user) { enterApp(j.user); } else { errEl.textContent = (j && j.message) ? j.message : "Invalid Username or Password."; }',
 '      } catch (err) { errEl.textContent = "Network error: " + err.message; }',
 '    });',
 '    document.getElementById("outBtn").addEventListener("click", doLogout);',
@@ -1581,58 +1856,38 @@ const HTML = [
 '      var url = URL.createObjectURL(blob); var a = document.createElement("a"); a.href = url; a.download = "arhims-full-backup.json"; a.click(); URL.revokeObjectURL(url);',
 '    });',
 '    document.getElementById("resetZeroBtn").addEventListener("click", async function () {',
-'      if (!confirm("Reset all operational records to 0?")) return;',
+'      if (!confirm("Reset operational transactions to 0? (Master catalog & users will stay saved)")) return;',
 '      var r = await fetch("/api/reset-zero", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ actor: actorName() }) });',
-'      var j = await r.json(); if (j.success) { notify("All records reset to 0"); loadData(); } else notify(j.message || "Error");',
+'      var j = await r.json(); if (j.success) { notify("Operational transactions reset to 0"); loadData(); } else notify(j.message || "Error");',
 '    });',
 '    document.querySelectorAll(".nav-btn").forEach(function (btn) {',
 '      btn.addEventListener("click", function () {',
-'        var name = btn.getAttribute("data-tab");',
-'        document.querySelectorAll(".tab").forEach(function (el) { el.style.display = "none"; });',
-'        document.getElementById("tab-" + name).style.display = "block";',
-'        document.querySelectorAll(".nav-btn").forEach(function (b) { b.classList.remove("active"); });',
-'        btn.classList.add("active");',
+'        var name = btn.getAttribute("data-tab"); document.querySelectorAll(".tab").forEach(function (el) { el.style.display = "none"; });',
+'        document.getElementById("tab-" + name).style.display = "block"; document.querySelectorAll(".nav-btn").forEach(function (b) { b.classList.remove("active"); }); btn.classList.add("active");',
 '      });',
 '    });',
 '    function renderCharts(st) {',
 '      var maxR = Math.max(1, Number(st.totalSales || 0), Number(st.totalPaid || 0), Number(st.finIncome || 0), Number(st.finExpense || 0), Number(st.salaryPaid || 0));',
 '      var revRows = [',
-'        { l: "Hospital Sales", v: Number(st.hospSales || 0) },',
-'        { l: "Pharmacy Sales", v: Number(st.phSaleAmt || 0) },',
-'        { l: "Total Collected", v: Number(st.totalPaid || 0) },',
-'        { l: "Pending Due", v: Number(st.totalDue || 0) },',
-'        { l: "Other Income", v: Number(st.finIncome || 0) },',
-'        { l: "Expense + Salary", v: Number(st.finExpense || 0) + Number(st.salaryPaid || 0) }',
+'        { l: "Hospital Sales", v: Number(st.hospSales || 0) }, { l: "Pharmacy Sales", v: Number(st.phSaleAmt || 0) },',
+'        { l: "Total Collected", v: Number(st.totalPaid || 0) }, { l: "Pending Due", v: Number(st.totalDue || 0) },',
+'        { l: "Other Income", v: Number(st.finIncome || 0) }, { l: "Expense + Salary", v: Number(st.finExpense || 0) + Number(st.salaryPaid || 0) }',
 '      ];',
-'      document.getElementById("revChart").innerHTML = revRows.map(function (x) {',
-'        var pct = Math.min(100, Math.round((x.v / maxR) * 100));',
-'        return "<div class=\\"bar-row\\"><div class=\\"bar-lbl\\">" + x.l + "</div><div class=\\"bar-track\\"><div class=\\"bar-fill\\" style=\\"width:" + pct + "%\\"></div></div><div class=\\"bar-val\\">₹" + x.v.toFixed(2) + "</div></div>";',
-'      }).join("");',
+'      document.getElementById("revChart").innerHTML = revRows.map(function (x) { var pct = Math.min(100, Math.round((x.v / maxR) * 100)); return "<div class=\\"bar-row\\"><div class=\\"bar-lbl\\">" + x.l + "</div><div class=\\"bar-track\\"><div class=\\"bar-fill\\" style=\\"width:" + pct + "%\\"></div></div><div class=\\"bar-val\\">₹" + x.v.toFixed(2) + "</div></div>"; }).join("");',
 '      var maxD = Math.max(1, Number(st.patientsCount || 0), Number(st.apptCount || 0), Number(st.admittedCount || 0), Number(st.labCount || 0), Number(st.radCount || 0), Number(st.empCount || 0));',
 '      var dRows = [',
-'        { l: "Patients", v: Number(st.patientsCount || 0) },',
-'        { l: "Appointments", v: Number(st.apptCount || 0) },',
-'        { l: "IPD Admitted", v: Number(st.admittedCount || 0) },',
-'        { l: "Lab Reports", v: Number(st.labCount || 0) },',
-'        { l: "Radiology", v: Number(st.radCount || 0) },',
-'        { l: "BME Units", v: Number(st.bmeCount || 0) },',
-'        { l: "HR Employees", v: Number(st.empCount || 0) }',
+'        { l: "Patients", v: Number(st.patientsCount || 0) }, { l: "Appointments", v: Number(st.apptCount || 0) },',
+'        { l: "IPD Admitted", v: Number(st.admittedCount || 0) }, { l: "Lab Reports", v: Number(st.labCount || 0) },',
+'        { l: "Radiology", v: Number(st.radCount || 0) }, { l: "BME Units", v: Number(st.bmeCount || 0) }, { l: "HR Employees", v: Number(st.empCount || 0) }',
 '      ];',
-'      document.getElementById("deptChart").innerHTML = dRows.map(function (x) {',
-'        var pct = Math.min(100, Math.round((x.v / maxD) * 100));',
-'        return "<div class=\\"bar-row\\"><div class=\\"bar-lbl\\">" + x.l + "</div><div class=\\"bar-track\\"><div class=\\"bar-fill\\" style=\\"width:" + pct + "%\\"></div></div><div class=\\"bar-val\\">" + x.v + "</div></div>";',
-'      }).join("");',
+'      document.getElementById("deptChart").innerHTML = dRows.map(function (x) { var pct = Math.min(100, Math.round((x.v / maxD) * 100)); return "<div class=\\"bar-row\\"><div class=\\"bar-lbl\\">" + x.l + "</div><div class=\\"bar-track\\"><div class=\\"bar-fill\\" style=\\"width:" + pct + "%\\"></div></div><div class=\\"bar-val\\">" + x.v + "</div></div>"; }).join("");',
 '    }',
 '    function renderDashLedger() {',
-'      if (!DATA) return;',
-'      var fDate = document.getElementById("dashDateFilter").value;',
-'      var rows = [];',
+'      if (!DATA) return; var fDate = document.getElementById("dashDateFilter").value; var rows = [];',
 '      (DATA.bills || []).forEach(function (b) { rows.push({ date: b.date, id: b.billNo, mod: b.billType || "Hospital", party: b.patientName, mode: b.payType, net: b.netFee, paid: b.paidAmount, due: b.dueAmount }); });',
 '      (DATA.pharmacySales || []).forEach(function (s) { rows.push({ date: s.date, id: s.invoiceNo, mod: "Pharmacy", party: s.patientName || s.medicineName, mode: s.payMode, net: s.netAmount, paid: s.paidAmount, due: s.dueAmount }); });',
 '      if (fDate) rows = rows.filter(function (r) { return r.date === fDate; });',
-'      document.getElementById("dashLedgerBody").innerHTML = rows.map(function (r) {',
-'        return "<tr><td>" + esc(r.date) + "</td><td><b>" + esc(r.id) + "</b></td><td>" + esc(r.mod) + "</td><td>" + esc(r.party) + "</td><td>" + esc(r.mode) + "</td><td>₹" + Number(r.net || 0).toFixed(2) + "</td><td>₹" + Number(r.paid || 0).toFixed(2) + "</td><td>₹" + Number(r.due || 0).toFixed(2) + "</td></tr>";',
-'      }).join("");',
+'      document.getElementById("dashLedgerBody").innerHTML = rows.map(function (r) { return "<tr><td>" + esc(r.date) + "</td><td><b>" + esc(r.id) + "</b></td><td>" + esc(r.mod) + "</td><td>" + esc(r.party) + "</td><td>" + esc(r.mode) + "</td><td>₹" + Number(r.net || 0).toFixed(2) + "</td><td>₹" + Number(r.paid || 0).toFixed(2) + "</td><td>₹" + Number(r.due || 0).toFixed(2) + "</td></tr>"; }).join("");',
 '    }',
 '    document.getElementById("dashDateFilter").addEventListener("change", renderDashLedger);',
 '    async function loadData() {',
@@ -1642,15 +1897,14 @@ const HTML = [
 '        applyBranding();',
 '        document.getElementById("dbTxt").textContent = j.dbMode || "";',
 '        document.getElementById("inName").value = INST.name || ""; document.getElementById("inType").value = INST.orgType || "Hospital & Pharmacy"; document.getElementById("inTag").value = INST.tagline || ""; document.getElementById("inGst").value = INST.gstin || ""; document.getElementById("inDl").value = INST.drugLicense || ""; document.getElementById("inReg").value = INST.regNo || ""; document.getElementById("inPhone").value = INST.phone || ""; document.getElementById("inEmail").value = INST.email || ""; document.getElementById("inPos").value = INST.placeOfSupply || ""; document.getElementById("inAddr").value = INST.address || "";',
-'        document.getElementById("sSales").textContent = "₹ " + Number(st.totalSales || 0).toFixed(2);',
-'        document.getElementById("sPaid").textContent = "₹ " + Number(st.totalPaid || 0).toFixed(2);',
-'        document.getElementById("sDue").textContent = "₹ " + Number(st.totalDue || 0).toFixed(2);',
-'        document.getElementById("sRef").textContent = "₹ " + Number(st.totalRefund || 0).toFixed(2);',
-'        document.getElementById("sPat").textContent = (st.patientsCount || 0) + " / " + (st.apptCount || 0);',
-'        document.getElementById("sIpd").textContent = String(st.admittedCount || 0);',
-'        document.getElementById("sDiag").textContent = String(Number(st.labCount || 0) + Number(st.radCount || 0));',
-'        document.getElementById("sBmeEmp").textContent = (st.bmeCount || 0) + " / " + (st.empCount || 0);',
+'        document.getElementById("inGeoEn").value = String(Boolean(INST.geoFenceEnabled)); document.getElementById("inGeoLat").value = INST.geoLat || ""; document.getElementById("inGeoLng").value = INST.geoLng || ""; document.getElementById("inGeoRad").value = INST.geoRadiusMeters || 100;',
+'        document.getElementById("sSales").textContent = "₹ " + Number(st.totalSales || 0).toFixed(2); document.getElementById("sPaid").textContent = "₹ " + Number(st.totalPaid || 0).toFixed(2); document.getElementById("sDue").textContent = "₹ " + Number(st.totalDue || 0).toFixed(2); document.getElementById("sRef").textContent = "₹ " + Number(st.totalRefund || 0).toFixed(2);',
+'        document.getElementById("sPat").textContent = (st.patientsCount || 0) + " / " + (st.apptCount || 0); document.getElementById("sIpd").textContent = String(st.admittedCount || 0); document.getElementById("sDiag").textContent = String(Number(st.labCount || 0) + Number(st.radCount || 0)); document.getElementById("sBmeEmp").textContent = (st.bmeCount || 0) + " / " + (st.empCount || 0);',
 '        renderCharts(st); renderDashLedger();',
+'        document.getElementById("medMasterList").innerHTML = (DATA.medicineCatalog || []).map(function (m) { return "<option value=\\"" + esc(m.medicineName) + "\\"></option>"; }).join("");',
+'        document.getElementById("medCatBody").innerHTML = (DATA.medicineCatalog || []).map(function (m) { return "<tr><td><b>" + esc(m.medicineName) + "</b></td><td>" + esc(m.batch) + "</td><td>" + esc(m.expiry) + "</td><td>₹" + Number(m.costPrice || 0).toFixed(2) + "</td><td>₹" + Number(m.mrp || 0).toFixed(2) + "</td><td>₹" + Number(m.saleRate || 0).toFixed(2) + "</td><td>" + (m.gstPct || 0) + "%</td></tr>"; }).join("");',
+'        document.getElementById("labParamList").innerHTML = (DATA.labParameters || []).map(function (p) { return "<option value=\\"" + esc(p.testName) + "\\"></option>"; }).join("");',
+'        document.getElementById("labParamBody").innerHTML = (DATA.labParameters || []).map(function (p) { return "<tr><td><b>" + esc(p.testName) + "</b></td><td>" + esc(p.unit) + "</td><td>" + esc(p.refRange) + "</td></tr>"; }).join("");',
 '        var drOpts = "<option value=\\"\\">-- Select Doctor --</option>" + (DATA.doctors || []).map(function (d) { return "<option value=\\"" + esc(d.name) + "\\">" + esc(d.name) + " (" + esc(d.department) + ")</option>"; }).join("");',
 '        ["pDoc", "apDoc", "iDoc", "bDoc", "lDoc"].forEach(function (id) { if (document.getElementById(id)) document.getElementById(id).innerHTML = drOpts; });',
 '        document.getElementById("iWard").innerHTML = "<option value=\\"\\">-- Select Ward --</option>" + (DATA.wards || []).map(function (w) { return "<option value=\\"" + esc(w.wardName) + "\\">" + esc(w.wardName) + " (₹" + w.dailyCharge + "/day)</option>"; }).join("");',
@@ -1671,12 +1925,12 @@ const HTML = [
 '        document.getElementById("radBody").innerHTML = (DATA.radiology || []).map(function (rd) { return "<tr><td><b>" + esc(rd.radId) + "</b></td><td>" + esc(rd.uhid) + "</td><td>" + esc(rd.patientName) + "</td><td>" + esc(rd.testName) + "</td><td>" + esc(rd.impression) + "</td><td><button class=\\"btn btn-o\\" onclick=\\"loadRad(\'" + esc(rd.radId) + "\')\\">Result</button> <button class=\\"btn btn-b\\" onclick=\\"printRad(\'" + esc(rd.radId) + "\')\\">Print</button></td></tr>"; }).join("");',
 '        document.getElementById("bmeBody").innerHTML = (DATA.bmePortable || []).map(function (m) { return "<tr><td><b>" + esc(m.bmeId) + "</b></td><td>" + esc(m.name) + "</td><td>" + esc(m.serialNo) + "</td><td>" + esc(m.location) + "</td><td>" + esc(m.calDueDate) + "</td><td>" + esc(m.batteryOk) + "</td><td>" + esc(m.status) + "</td><td><button class=\\"btn btn-o\\" onclick=\\"editBme(\'" + esc(m.bmeId) + "\')\\">Edit</button></td></tr>"; }).join("");',
 '        document.getElementById("empBody").innerHTML = (DATA.employees || []).map(function (e) { return "<tr><td><b>" + esc(e.empId) + "</b></td><td>" + esc(e.name) + "</td><td>" + esc(e.designation) + "</td><td>" + esc(e.department) + "</td><td>₹" + Number(e.basicSalary || 0).toFixed(2) + "</td><td>₹" + Number(e.allowance || 0).toFixed(2) + "</td><td><button class=\\"btn btn-o\\" onclick=\\"editEmp(\'" + esc(e.empId) + "\')\\">Edit</button></td></tr>"; }).join("");',
-'        document.getElementById("attBody").innerHTML = (DATA.attendance || []).map(function (a) { return "<tr><td>" + esc(a.date) + "</td><td><b>" + esc(a.empId) + "</b></td><td>" + esc(a.empName) + "</td><td>" + esc(a.status) + "</td><td>" + esc(a.inTime) + " - " + esc(a.outTime) + "</td><td>" + esc(a.source || "HR") + "</td></tr>"; }).join("");',
+'        document.getElementById("attBody").innerHTML = (DATA.attendance || []).map(function (a) { var ph = (a.photoIn || a.photoOut) ? "<img src=\\"" + (a.photoOut || a.photoIn) + "\\" width=\\"36\\" height=\\"28\\" style=\\"border-radius:4px;object-fit:cover;\\" />" : "-"; return "<tr><td>" + esc(a.date) + "</td><td><b>" + esc(a.empId) + "</b></td><td>" + esc(a.empName) + "</td><td>" + esc(a.status) + "</td><td>" + esc(a.inTime) + " - " + esc(a.outTime) + "</td><td>" + ph + "</td><td>" + esc(a.source || "HR") + "</td></tr>"; }).join("");',
 '        document.getElementById("rosBody").innerHTML = (DATA.roster || []).map(function (r) { return "<tr><td>" + esc(r.date) + "</td><td>" + esc(r.empName) + "</td><td>" + esc(r.shift) + "</td><td>" + esc(r.dutyArea) + "</td></tr>"; }).join("");',
 '        document.getElementById("salBody").innerHTML = (DATA.salaries || []).map(function (s) { return "<tr><td><b>" + esc(s.salId) + "</b></td><td>" + esc(s.month) + "</td><td>" + esc(s.empName) + "</td><td>" + s.presentDays + "/" + s.workingDays + "</td><td>₹" + Number(s.netSalary || 0).toFixed(2) + "</td><td><button class=\\"btn btn-b\\" onclick=\\"printSal(\'" + esc(s.salId) + "\')\\">Slip</button></td></tr>"; }).join("");',
 '        document.getElementById("finBody").innerHTML = (DATA.financialEntries || []).map(function (f) { return "<tr><td><b>" + esc(f.finId) + "</b></td><td>" + esc(f.date) + "</td><td>" + esc(f.type) + "</td><td>" + esc(f.head) + "</td><td>" + esc(f.mode) + "</td><td>₹" + Number(f.amount || 0).toFixed(2) + "</td></tr>"; }).join("");',
 '        document.getElementById("usrBody").innerHTML = (DATA.users || []).map(function (u) { var del = String(u.username).toLowerCase() === "aarif" ? "-" : "<button class=\\"btn btn-r\\" onclick=\\"delUser(\'" + esc(u.id) + "\')\\">Del</button>"; return "<tr><td>" + esc(u.name) + "</td><td><b>" + esc(u.username) + "</b></td><td>" + esc(u.role) + "</td><td>" + esc(u.status || "Active") + "</td><td>" + del + "</td></tr>"; }).join("");',
-'        document.getElementById("logBody").innerHTML = (DATA.auditLogs || []).slice(0, 120).map(function (lg) { return "<tr><td>" + esc(lg.time) + "</td><td><b>" + esc(lg.user) + "</b></td><td>" + esc(lg.module) + "</td><td>" + esc(lg.action) + "</td></tr>"; }).join("");',
+'        document.getElementById("logBody").innerHTML = (DATA.auditLogs || []).slice(0, 140).map(function (lg) { return "<tr><td>" + esc(lg.time) + "</td><td><b>" + esc(lg.user) + "</b></td><td>" + esc(lg.module) + "</td><td>" + esc(lg.action) + "</td></tr>"; }).join("");',
 '      } catch (err) {}',
 '    }',
 '    window.editEmp = function (empId) {',
@@ -1686,8 +1940,7 @@ const HTML = [
 '    };',
 '    window.editBme = function (bmeId) {',
 '      var m = (DATA.bmePortable || []).find(function (x) { return x.bmeId === bmeId; }); if (!m) return;',
-'      document.getElementById("bmeId").value = m.bmeId; document.getElementById("bmeName").value = m.name; document.getElementById("bmeSer").value = m.serialNo || ""; document.getElementById("bmeLoc").value = m.location || ""; document.getElementById("bmeStat").value = m.status || "Operational"; document.getElementById("bmeCal").value = m.calDueDate || ""; document.getElementById("bmeBat").value = m.batteryOk || "Yes"; document.getElementById("bmeNote").value = m.notes || "";',
-'      notify("Loaded " + m.bmeId + " for Edit");',
+'      document.getElementById("bmeId").value = m.bmeId; document.getElementById("bmeName").value = m.name; document.getElementById("bmeSer").value = m.serialNo || ""; document.getElementById("bmeLoc").value = m.location || ""; document.getElementById("bmeStat").value = m.status || "Operational"; document.getElementById("bmeCal").value = m.calDueDate || ""; document.getElementById("bmeBat").value = m.batteryOk || "Yes"; document.getElementById("bmeNote").value = m.notes || ""; notify("Loaded " + m.bmeId + " for Edit");',
 '    };',
 '    window.editPat = function (uhid) { document.getElementById("pUhid").value = uhid; document.getElementById("pUhid").dispatchEvent(new Event("change")); };',
 '    window.printPat = function (uhid) { var p = (DATA.patients || []).find(function (x) { return x.uhid === uhid; }); if (!p) return; printDoc("OPD Card " + p.uhid, "<h3>OPD REGISTRATION SLIP</h3><p><b>UHID:</b> " + esc(p.uhid) + " | <b>Date:</b> " + esc(p.date) + "</p><p><b>Patient:</b> " + esc(p.name) + " | <b>Age/Sex:</b> " + p.age + "/" + esc(p.gender) + " | <b>Mobile:</b> " + esc(p.contact) + "</p><p><b>Doctor:</b> " + esc(p.doctor) + " | <b>Dept:</b> " + esc(p.department) + "</p><p><b>Diagnosis:</b> " + esc(p.diagnosis) + "</p><div style=\\"min-height:140px;border:1px solid #cbd5e1;padding:10px;margin-top:8px;\\"><b>Rx / Advice:</b><br/>" + esc(p.rxText) + "</div>"); };',
@@ -1705,8 +1958,16 @@ const HTML = [
 '    window.printSal = function (salId) { var s = (DATA.salaries || []).find(function (x) { return x.salId === salId; }); if (!s) return; printDoc("Salary Slip " + s.salId, "<h3>EMPLOYEE SALARY SLIP (" + esc(s.month) + ")</h3><p><b>Slip ID:</b> " + esc(s.salId) + " | <b>Emp ID:</b> " + esc(s.empId) + " | <b>Name:</b> " + esc(s.empName) + "</p><table><thead><tr><th>Present/Working</th><th>Basic</th><th>Allowance</th><th>Deduction</th><th>Net Paid</th></tr></thead><tbody><tr><td>" + s.presentDays + "/" + s.workingDays + "</td><td>₹" + Number(s.basicSalary).toFixed(2) + "</td><td>₹" + Number(s.allowance).toFixed(2) + "</td><td>₹" + Number(s.deduction).toFixed(2) + "</td><td><b>₹" + Number(s.netSalary).toFixed(2) + "</b></td></tr></tbody></table>"); };',
 '    window.delUser = async function (userId) { if (!confirm("Delete user?")) return; var r = await fetch("/api/users/delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ userId: userId, actor: actorName() }) }); var j = await r.json(); if (j.success) { notify("User deleted"); loadData(); } else notify(j.message || "Error"); };',
 '    document.getElementById("saveInstBtn").addEventListener("click", async function () {',
-'      var r = await fetch("/api/institute/save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: document.getElementById("inName").value, logoDataUrl: pendingLogoUrl, orgType: document.getElementById("inType").value, tagline: document.getElementById("inTag").value, gstin: document.getElementById("inGst").value, drugLicense: document.getElementById("inDl").value, regNo: document.getElementById("inReg").value, phone: document.getElementById("inPhone").value, email: document.getElementById("inEmail").value, placeOfSupply: document.getElementById("inPos").value, address: document.getElementById("inAddr").value, actor: actorName() }) });',
-'      var j = await r.json(); if (j.success) { notify("Institute & Logo saved"); loadData(); } else notify(j.message || "Error");',
+'      var r = await fetch("/api/institute/save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: document.getElementById("inName").value, logoDataUrl: pendingLogoUrl, orgType: document.getElementById("inType").value, tagline: document.getElementById("inTag").value, gstin: document.getElementById("inGst").value, drugLicense: document.getElementById("inDl").value, regNo: document.getElementById("inReg").value, phone: document.getElementById("inPhone").value, email: document.getElementById("inEmail").value, placeOfSupply: document.getElementById("inPos").value, address: document.getElementById("inAddr").value, geoFenceEnabled: document.getElementById("inGeoEn").value === "true", geoLat: document.getElementById("inGeoLat").value, geoLng: document.getElementById("inGeoLng").value, geoRadiusMeters: Number(document.getElementById("inGeoRad").value || 100), actor: actorName() }) });',
+'      var j = await r.json(); if (j.success) { notify("Institute, Logo & Geo-Fence saved"); loadData(); } else notify(j.message || "Error");',
+'    });',
+'    document.getElementById("saveMedCatBtn").addEventListener("click", async function () {',
+'      var r = await fetch("/api/pharmacy/catalog/save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ medicineName: document.getElementById("mcName").value, batch: document.getElementById("mcBatch").value, expiry: document.getElementById("mcExp").value, costPrice: Number(document.getElementById("mcCost").value || 0), mrp: Number(document.getElementById("mcMrp").value || 0), saleRate: Number(document.getElementById("mcRate").value || 0), gstPct: Number(document.getElementById("mcGst").value || 0), actor: actorName() }) });',
+'      var j = await r.json(); if (j.success) { ["mcName", "mcBatch", "mcExp", "mcCost", "mcMrp", "mcRate", "mcGst"].forEach(function (id) { document.getElementById(id).value = ""; }); notify("Medicine Master saved"); loadData(); } else notify(j.message || "Error");',
+'    });',
+'    document.getElementById("saveLabParamBtn").addEventListener("click", async function () {',
+'      var r = await fetch("/api/lab/parameter/save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ testName: document.getElementById("lpName").value, unit: document.getElementById("lpUnit").value, refRange: document.getElementById("lpRef").value, actor: actorName() }) });',
+'      var j = await r.json(); if (j.success) { ["lpName", "lpUnit", "lpRef"].forEach(function (id) { document.getElementById(id).value = ""; }); notify("Lab Parameter saved"); loadData(); } else notify(j.message || "Error");',
 '    });',
 '    document.getElementById("clearPatBtn").addEventListener("click", function () { ["pUhid", "pName", "pGuard", "pMob", "pAge", "pDept", "pAddr", "pDiag", "pRx"].forEach(function (id) { document.getElementById(id).value = ""; }); });',
 '    document.getElementById("savePatBtn").addEventListener("click", async function () {',
